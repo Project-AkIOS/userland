@@ -994,6 +994,14 @@ akm_res_offset(void)
 			    userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"AkiosMetal: %s", why ? why : "refused"] }];
 		}
 	}
+	if (error != nil) {
+		/* (11-30) a failed command buffer, said: the first 24 of a process, then every 256th */
+		static uint32_t failed;
+		uint32_t n = __atomic_add_fetch(&failed, 1, __ATOMIC_RELAXED);
+		if (n <= 24 || (n & 255) == 0)
+			akios_say("command buffer %s failed (%u so far): %s (code %ld)\n", [(id)self label] ? [[(id)self label] UTF8String] : "(no label)", n,
+				  error.localizedDescription.UTF8String ?: "?", (long)error.code);
+	}
 	[super didCompleteWithStartTime:start endTime:end error:error];
 	@synchronized (_akHeld) {
 		[_akHeld removeAllObjects];

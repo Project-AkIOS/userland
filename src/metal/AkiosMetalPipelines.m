@@ -894,9 +894,10 @@ akm_set_vertex_descriptor(hakios_metal_program *program, MTLVertexDescriptor *vd
 	if ([d maxVertexAmplificationCount] > 1) {
 		return [NSString stringWithFormat:@"maxVertexAmplificationCount %lu; profile 0 amplifies nothing (1)", (unsigned long)[d maxVertexAmplificationCount]];
 	}
-	if ([[[d vertexLinkedFunctions] functions] count] != 0 || [[[d vertexLinkedFunctions] binaryFunctions] count] != 0 ||
-	    [[[d fragmentLinkedFunctions] functions] count] != 0 || [[[d fragmentLinkedFunctions] binaryFunctions] count] != 0) {
-		return @"linked functions (dynamic linking, visible functions) are not served; each stage is one module compiled whole";
+	/* (11-30) linked visible functions ARE served (their AIR handed to the core: hakios_metal_linked_functions, as the
+	 * old plug-in does since 11-29 -- iOS 27's icon effects and the lock screen's glass clock); binary functions not */
+	if ([[[d vertexLinkedFunctions] binaryFunctions] count] != 0 || [[[d fragmentLinkedFunctions] binaryFunctions] count] != 0) {
+		return @"linked binary functions (precompiled for Apple's GPU) are not served";
 	}
 	if ([[d vertexPreloadedLibraries] count] != 0 || [[d fragmentPreloadedLibraries] count] != 0) {
 		return @"preloaded dynamic libraries are not served";
@@ -1024,6 +1025,33 @@ akm_compile_queue(void)
 		hakios_metal_constant vsConstants[64], fsConstants[64];
 		unsigned vsCount = akios_function_constants(vs, vsConstants, 64), fsCount = akios_function_constants(fs, fsConstants, 64);
 
+		/* (11-30) the stages' linked functions (MTLLinkedFunctions functions and privateFunctions), each one's AIR, for the
+		 * core to resolve NAME.MTL_VISIBLE_FN_REF calls with (taken by the program made next) */
+		{
+			NSMutableArray *linkedAir = [NSMutableArray array];
+			for (MTLLinkedFunctions *lf in @[[descriptor vertexLinkedFunctions] ?: [MTLLinkedFunctions linkedFunctions],
+							 [descriptor fragmentLinkedFunctions] ?: [MTLLinkedFunctions linkedFunctions]]) {
+				NSMutableArray *all = [NSMutableArray arrayWithArray:[lf functions] ?: @[]];
+				if ([lf respondsToSelector:@selector(privateFunctions)]) [all addObjectsFromArray:[lf privateFunctions] ?: @[]];
+				for (id f in all) {
+					NSData *air = [f respondsToSelector:sel_getUid("bitcodeData")] ? akm_bitcode_for(f, nil, NO) : nil;
+					if ([air length] != 0) [linkedAir addObject:air];
+				}
+			}
+			const void *bc[16];
+			size_t sz[16];
+			unsigned n = 0;
+			for (NSData *air in linkedAir) {
+				if (n == 16) break;
+				bc[n] = [air bytes];
+				sz[n++] = [air length];
+			}
+			hakios_metal_linked_functions(bc, sz, n);
+			if (n != 0) {
+				static int said;
+				if (said++ < 8) akios_say("pipeline %s + %s links %u visible function(s)\n", [[vs name] UTF8String], [[fs name] UTF8String], n);
+			}
+		}
 		program = hakios_metal_program_new_bitcode_constants([vsAir bytes], [vsAir length], vsConstants, vsCount, fsAir != nil ? [fsAir bytes] : NULL,
 								     fsAir != nil ? [fsAir length] : 0,
 								     fsConstants, fsCount, format);
