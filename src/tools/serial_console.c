@@ -28,6 +28,11 @@
 #include <termios.h>
 #include <unistd.h>
 #include <util.h>
+#include <sys/param.h>
+/* (libproc.h is not in the SDK: libsystem_kernel's own) */
+extern int proc_listallpids(void *buffer, int buffersize);
+extern int proc_name(int pid, void *buffer, uint32_t buffersize);
+#include <ftw.h>
 
 #define DEVICE                  "/dev/hakios-serial"
 #define HAKIOS_SERIAL_KLOG      _IOW('h', 0x53, int)    /* the kernel's hakios.akita_serial.c has the same */
@@ -284,6 +289,58 @@ done:
 
 /* built-ins for a system without its own ls and cat (11-26: a plug-in's trace file in /private/var/tmp, read over this
  * port): "ls [DIR]" names, sizes and kinds; "cat FILE..." the bytes, newlines sent as CR LF */
+
+/* (11-29) kill NAME|PID [SIG]: a signal (default SIGTERM) to that process, or to every process of that name (proc_name) */
+static void
+builtin_kill(const char *who, int sig)
+{
+	char *end;
+	long pid = strtol(who, &end, 10);
+	int sent = 0;
+
+	if (*end == 0 && pid > 0) {
+		if (kill((pid_t)pid, sig) != 0) {
+			say("kill: %ld: %s\n", pid, strerror(errno));
+		} else {
+			say("kill: %ld signalled\n", pid);
+		}
+		return;
+	}
+	int n = proc_listallpids(NULL, 0);
+	if (n <= 0) {
+		say("kill: no process list\n");
+		return;
+	}
+	pid_t *pids = calloc((size_t)n + 64, sizeof(pid_t));
+	n = proc_listallpids(pids, (int)(((size_t)n + 64) * sizeof(pid_t)));
+	for (int i = 0; i < n; i++) {
+		char name[2 * MAXCOMLEN + 1] = "";
+		if (pids[i] > 1 && proc_name(pids[i], name, sizeof(name)) > 0 && strcmp(name, who) == 0) {
+			if (kill(pids[i], sig) == 0) {
+				say("kill: %s[%d] signalled\n", name, pids[i]);
+				sent++;
+			} else {
+				say("kill: %s[%d]: %s\n", name, pids[i], strerror(errno));
+			}
+		}
+	}
+	free(pids);
+	if (sent == 0) {
+		say("kill: no process called %s\n", who);
+	}
+}
+
+static int
+rmtree_one(const char *path, const struct stat *st, int type, struct FTW *ftw)
+{
+	(void)st;
+	(void)ftw;
+	if ((type == FTW_DP ? rmdir(path) : unlink(path)) != 0) {
+		say("rmtree: %s: %s\n", path, strerror(errno));
+	}
+	return 0;
+}
+
 static void
 builtin_ls(const char *dir)
 {
@@ -366,9 +423,15 @@ command(char *line)
 		for (int i = 1; i < argc; i++) {
 			builtin_cat(argv[i]);
 		}
+	} else if (strcmp(argv[0], "kill") == 0 && argc > 1) {
+		builtin_kill(argv[1], argc > 2 ? atoi(argv[2]) : SIGTERM);
+	} else if (strcmp(argv[0], "rmtree") == 0 && argc > 1) {
+		for (int i = 1; i < argc; i++) {
+			nftw(argv[i], rmtree_one, 16, FTW_DEPTH | FTW_PHYS);
+		}
 	} else if (strcmp(argv[0], "help") == 0) {
 		say("cd [DIR]; reboot; exit; klog on|off (the kernel log on this port); sh (%s -i, when there is one);\n"
-		    "ls [DIR], cat FILE... (built in where the system has none);\n"
+		    "ls [DIR], cat FILE... (built in where the system has none); kill NAME|PID [SIG]; rmtree PATH...;\n"
 		    "anything else: a program with its arguments ('...' and \"...\" quote), run on a pty; ^C interrupts it.\n",
 		    JB_SH);
 	} else if (strcmp(argv[0], "sh") == 0 && argc == 1) {
