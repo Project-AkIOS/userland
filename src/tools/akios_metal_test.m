@@ -5,6 +5,7 @@
  *   A2. waitUntilCompleted on the last one
  *   A3. a command buffer that signals a shared event (kernel command 3): the value set
  *   A4. an MTLEvent between two queues: the waiter held until the signal; an MTLFence made
+ *   D9. tessellation (emulated): a quad patch at factors 4 and 1 covers the target; an edge factor of 0 culls it
  *   C2i / D1i. fill_id and the triangle through indirect command buffers (compute, render)
  *   E1-E6. a survey (said, not failed): newFunctionWithDescriptor, binary archives, residency sets, texture views from
  *       a descriptor, indirect command buffers, counters and the newer capability answers
@@ -811,6 +812,100 @@ main(int argc, char **argv)
 			    "top-right %c (k)\n", icb ? object_getClassName(icb) : "nil", (long)cb.status, cb_error(cb), itl, ibl, ibr, itr);
 			if (icb == nil || cb.status != MTLCommandBufferStatusCompleted || itl != 'b' || ibl != 'r' || ibr != 'g' || itr != 'k') {
 				return 29;
+			}
+		}
+		/* D9 (11-30): tessellation, emulated -- one quad patch over the whole target (control points at the corners,
+		 * through [[stage_in]] per patch control point), red along u, green along v: with every factor 4, and 1, the
+		 * target covered (no pixel left at the blue clear colour), top-left green (u 0, v 1), bottom-right red; with
+		 * an edge factor 0 the patch culled (all blue) */
+		{
+			NSMutableData *tl = [NSMutableData data], *tm = [NSMutableData data];
+			const struct { const char *name; unsigned char type; const unsigned char *bc; unsigned len; } tf[2] = {
+				{ "tess_quad_vs", 0, tess_quad_vs_bc, tess_quad_vs_bc_len }, { "tri_color_fs", 1, tri_color_fs_bc, tri_color_fs_bc_len } };
+			for (int i = 0; i < 2; i++) {
+				NSMutableData *e = [NSMutableData data];
+				void (^tag)(const char *, const void *, uint16_t) = ^(const char *t, const void *v, uint16_t n) {
+					[e appendBytes:t length:4]; [e appendBytes:&n length:2]; [e appendBytes:v length:n];
+				};
+				const uint16_t vers[4] = { 2, 8, 4, 0 };
+				const uint64_t offt[3] = { 0, 0, tm.length }, mdsz = tf[i].len;
+				tag("NAME", tf[i].name, (uint16_t)(strlen(tf[i].name) + 1)); tag("TYPE", &tf[i].type, 1); tag("VERS", vers, 8);
+				tag("OFFT", offt, 24); tag("MDSZ", &mdsz, 8);
+				[e appendBytes:"ENDT" length:4];
+				uint32_t len = (uint32_t)e.length + 4;
+				[tl appendBytes:&len length:4]; [tl appendData:e];
+				[tm appendBytes:tf[i].bc length:tf[i].len];
+			}
+			uint8_t head[0x58] = { 'M', 'T', 'L', 'B' };
+			uint16_t hv[2] = { 32769, 2 };
+			memcpy(head + 4, hv, 4);
+			uint32_t count = 2;
+			NSMutableData *lst = [NSMutableData dataWithBytes:&count length:4];
+			[lst appendData:tl];
+			uint64_t hw[3] = { sizeof(head) + lst.length + tm.length, sizeof(head), lst.length - 4 }, mw[2] = { sizeof(head) + lst.length, tm.length };
+			memcpy(head + 0x10, hw, 24); memcpy(head + 0x48, mw, 16);
+			NSMutableData *lib = [NSMutableData dataWithBytes:head length:sizeof(head)];
+			[lib appendData:lst]; [lib appendData:tm];
+			id<MTLLibrary> tlib = [dev newLibraryWithData:dispatch_data_create(lib.bytes, lib.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT) error:&error];
+			MTLRenderPipelineDescriptor *td = [MTLRenderPipelineDescriptor new];
+			td.vertexFunction = [tlib newFunctionWithName:@"tess_quad_vs"];
+			td.fragmentFunction = [tlib newFunctionWithName:@"tri_color_fs"];
+			td.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+			MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+			vd.attributes[0].format = MTLVertexFormatFloat2;
+			vd.attributes[0].offset = 0;
+			vd.attributes[0].bufferIndex = 0;
+			vd.layouts[0].stride = 8;
+			vd.layouts[0].stepFunction = MTLVertexStepFunctionPerPatchControlPoint;
+			td.vertexDescriptor = vd;
+			td.maxTessellationFactor = 16;
+			td.tessellationPartitionMode = MTLTessellationPartitionModeInteger;
+			td.tessellationFactorStepFunction = MTLTessellationFactorStepFunctionPerPatch;
+			NSError *te = nil;
+			id<MTLRenderPipelineState> tp = td.vertexFunction && td.fragmentFunction ? [dev newRenderPipelineStateWithDescriptor:td error:&te] : nil;
+			printf("D9: tessellation pipeline %s%s%s\n", tp ? object_getClassName(tp) : "nil", te ? " -- " : "", te ? te.localizedDescription.UTF8String : "");
+			if (tp == nil) {
+				return 30;
+			}
+			const float cps[8] = { -1, -1, 1, -1, 1, 1, -1, 1 };
+			id<MTLBuffer> cpb = [dev newBufferWithBytes:cps length:sizeof(cps) options:MTLResourceStorageModeShared];
+			id<MTLBuffer> fb = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+			int (^draw)(uint16_t, uint16_t, unsigned *, char *) = ^int(uint16_t inside, uint16_t edge0, unsigned *blue, char *corners) {
+				uint16_t *h = fb.contents;
+				for (int i = 0; i < 4; i++) h[i] = i == 0 ? edge0 : inside;
+				h[4] = h[5] = inside;
+				MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+				d.colorAttachments[0].texture = st;
+				d.colorAttachments[0].loadAction = MTLLoadActionClear;
+				d.colorAttachments[0].storeAction = MTLStoreActionStore;
+				d.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
+				id<MTLCommandBuffer> cb = [q commandBuffer];
+				id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:d];
+				[re setRenderPipelineState:tp];
+				[re setVertexBuffer:cpb offset:0 atIndex:0];
+				[re setTessellationFactorBuffer:fb offset:0 instanceStride:0];
+				[re drawPatches:4 patchStart:0 patchCount:1 patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
+				[re endEncoding];
+				[cb commit];
+				[cb waitUntilCompleted];
+				IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL);
+				const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+				const size_t rows = IOSurfaceGetBytesPerRow(surface);
+				*blue = 0;
+				for (unsigned y = 0; y < RH; y++) for (unsigned x = 0; x < RW; x++) *blue += base[rows * y + 4 * x] > 128;
+				IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+				corners[0] = at(2, 2); corners[1] = at(RW - 3, RH - 3); corners[2] = 0;
+				if (cb.status != MTLCommandBufferStatusCompleted) printf("D9: the command buffer: %s\n", cb_error(cb));
+				return (int)cb.status;
+			};
+			unsigned b4, b1, b0;
+			char k4[3], k1[3], k0[3];
+			int s4 = draw(0x4400, 0x4400, &b4, k4), s1 = draw(0x3c00, 0x3c00, &b1, k1), s0 = draw(0x4400, 0x0000, &b0, k0);
+			printf("D9: factors 4: status %d, %u of %u pixels left blue (0), top-left %c (g), bottom-right %c (r); factors 1: status %d, "
+			    "%u blue (0), %c %c; an edge factor 0: status %d, %u blue (%u: culled)\n", s4, b4, RW * RH, k4[0], k4[1], s1, b1, k1[0], k1[1],
+			    s0, b0, RW * RH);
+			if (s4 != 4 || s1 != 4 || s0 != 4 || b4 != 0 || b1 != 0 || b0 != RW * RH || k4[0] != 'g' || k4[1] != 'r') {
+				return 31;
 			}
 		}
 		id<MTLCommandBuffer> d2 = pass(st, MTLLoadActionLoad, MTLClearColorMake(1, 1, 1, 1), 3);

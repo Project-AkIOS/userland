@@ -269,10 +269,16 @@ unsigned akios_function_constants(id function, hakios_metal_constant *out, unsig
 	uint8_t _specMask[32];
 	int _specMasked;
 	char _standIn[256];                 /* not empty: a stand-in, no program -- why it could not be built (akm_stand_in) */
+	/* (11-30) tessellation, as the descriptor set it (the patch draws read it) */
+	unsigned _tessMax, _tessPartition, _tessCCW, _tessStep, _tessCPIndex, _tessScaled;
 }
 - (instancetype)initWithAkiosDevice:(AkiosMaliDevice *)device program:(hakios_metal_program *)program
 			  descriptor:(MTLRenderPipelineDescriptor *)descriptor;
 - (hakios_metal_program *)akProgram;
+/* (11-30) the descriptor's tessellation settings: max factor (1 .. 16), partition mode, output winding (1: counter-clockwise),
+ * factor step function, control point index type */
+- (void)akTessMax:(unsigned *)max partition:(unsigned *)partition ccw:(unsigned *)ccw step:(unsigned *)step cpIndex:(unsigned *)cpIndex;
+- (BOOL)akTessScaled;      /* tessellationFactorScaleEnabled: the encoder's scale applies */
 - (void)akSetStandIn:(const char *)why;
 - (const char *)akStandIn;          /* NULL for a real pipeline */
 - (void)akSetProgram:(hakios_metal_program *)program;      /* a background compile's result: no longer a stand-in */

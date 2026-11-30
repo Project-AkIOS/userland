@@ -67,6 +67,11 @@ akm_adopt(Class cls, Protocol *protocol, const char *name)
 	MTLWinding _frontFacingWinding;             /* -setFrontFacingWinding:'s, also in _pass.winding for the draws */
 	char _refused[160];                         /* a binding or state this encoder could not take: the next draw is failed by it */
 	NSMutableIndexSet *_visibilityCounted;      /* the result words (offset / 8) a draw of this encoder has counted into */
+	/* (11-30) tessellation: the factor buffer, its offset and instance stride, the scale */
+	AkiosMaliBuffer *_tessFactors;
+	NSUInteger _tessFactorOffset, _tessFactorStride;
+	float _tessScale;
+	BOOL _tessScaleSet;
 }
 - (instancetype)initWithAkiosCommandBuffer:(AkiosMaliCommandBuffer *)commandBuffer pass:(const struct hakios_metal_render_pass *)pass
 			       colorTexture:(AkiosMaliTexture *)texture;
@@ -320,7 +325,25 @@ akm_spend_clears(struct hakios_metal_render_pass *pass)
 	_akUniqueIdentifier = akios_next_id();
 	_specBinding = -1;          /* (none until akKeepFragment: an ivar's 0 named buffer 0 -- a background compile's
 				     *  state asked to specialise with no bitcode and no bytes at every draw, 11-11) */
+	/* (11-30) tessellation: the grid's size is the densest the max factor allows (16 at most here: Apple3's) */
+	_tessMax = (unsigned)MIN(MAX([descriptor maxTessellationFactor], 1u), 16u);
+	_tessPartition = (unsigned)[descriptor tessellationPartitionMode];
+	_tessCCW = [descriptor tessellationOutputWindingOrder] == MTLWindingCounterClockwise;
+	_tessStep = (unsigned)[descriptor tessellationFactorStepFunction];
+	_tessCPIndex = (unsigned)[descriptor tessellationControlPointIndexType];
+	_tessScaled = [descriptor isTessellationFactorScaleEnabled];
 	return self;
+}
+
+- (BOOL)akTessScaled { return _tessScaled != 0; }
+
+- (void)akTessMax:(unsigned *)max partition:(unsigned *)partition ccw:(unsigned *)ccw step:(unsigned *)step cpIndex:(unsigned *)cpIndex
+{
+	*max = _tessMax ? _tessMax : 16;
+	*partition = _tessPartition;
+	*ccw = _tessCCW;
+	*step = _tessStep;
+	*cpIndex = _tessCPIndex;
 }
 
 - (void)dealloc
@@ -1533,27 +1556,96 @@ akm_trace_draw(const void *which, const char *program, const struct hakios_metal
 	     indexOffset:0 baseVertex:0 baseInstance:0];
 }
 
+/*
+ * (11-30) Patches, tessellated in the vertex function (compile_mali.c's emulated tessellator): a draw of patchCount x K
+ * vertices, K three per triangle of the densest grid the pipeline allows (quad 2 x max^2 triangles, triangle max^2),
+ * with the hidden parameters in [[buffer(30)]] -- the factor buffer's address, the patch and control point index
+ * buffers', the partition, the winding and the scale. Triangles past a patch's own grid are drawn as points of no area.
+ */
+- (void)akDrawPatches:(SEL)sel points:(NSUInteger)points start:(NSUInteger)patchStart count:(NSUInteger)patchCount
+	   patchIndex:(id)patchIndexBuffer patchIndexOffset:(NSUInteger)patchIndexOffset cpIndex:(id)cpIndexBuffer
+	cpIndexOffset:(NSUInteger)cpIndexOffset instances:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
+{
+	hakios_metal_program *program = [_pipeline akProgram];
+	int quad = 0;
+	const unsigned n = program != NULL ? hakios_metal_program_patch(program, &quad) : 0;
+
+	if (_pipeline != nil && [_pipeline akStandIn] != NULL) {
+		return;         /* (a stand-in's draws are skipped, as any) */
+	}
+	if (n == 0) {
+		[self akRefuseDraw:sel what:"with a pipeline whose vertex function is not a post-tessellation one"];
+		return;
+	}
+	if (points != n) {
+		akios_say("note: -%s with %lu control points; the function's patch has %u (its own count is used)\n", sel_getName(sel),
+			  (unsigned long)points, n);
+	}
+	if (_tessFactors == nil) {
+		[self akRefuseDraw:sel what:"with no tessellation factor buffer set"];
+		return;
+	}
+	if (_vsBuffers[30] != nil && _vsHighest > 30) {
+		AK_ONCE("a patch draw's vertex stage binds buffer 30 itself; the hidden tessellation parameters take its place\n");
+	}
+	unsigned max, partition, ccw, step, cpType;
+	[_pipeline akTessMax:&max partition:&partition ccw:&ccw step:&step cpIndex:&cpType];
+	struct {
+		uint64_t factors, patchIndex, cpIndex;
+		uint32_t instanceStride, patchStart, perPatch, maxLevel, partition, ccw;
+		float scale;
+		uint32_t patchStride, cp16, pad;
+	} params = { 0 };
+	_Static_assert(sizeof(params) == 64, "compile_mali.c's struct tess_params");
+	const unsigned trianglesMost = quad ? 2 * max * max : max * max;
+	params.factors = [_tessFactors gpuAddress] + _tessFactorOffset;
+	params.patchIndex = patchIndexBuffer != nil ? [(AkiosMaliBuffer *)patchIndexBuffer gpuAddress] + patchIndexOffset : 0;
+	params.cpIndex = cpIndexBuffer != nil ? [(AkiosMaliBuffer *)cpIndexBuffer gpuAddress] + cpIndexOffset : 0;
+	/* MTLTessellationFactorStepFunction: 0 constant, 1 per patch, 2 per instance, 3 per patch and per instance */
+	params.patchStride = (step == 1 || step == 3) ? (quad ? 12 : 8) : 0;
+	params.instanceStride = (step == 2 || step == 3) ? (uint32_t)_tessFactorStride : 0;
+	params.patchStart = (uint32_t)patchStart;
+	params.perPatch = 3 * trianglesMost;
+	params.maxLevel = max;
+	params.partition = partition;
+	params.ccw = ccw;
+	params.scale = _tessScaleSet && [_pipeline akTessScaled] ? _tessScale : 1.0f;
+	params.cp16 = cpType == MTLTessellationControlPointIndexTypeUInt16;
+	if (patchIndexBuffer != nil) [_akCommandBuffer akHold:patchIndexBuffer];
+	if (cpIndexBuffer != nil) [_akCommandBuffer akHold:cpIndexBuffer];
+	[self setVertexBytes:&params length:sizeof(params) atIndex:30];
+	if (patchCount == 0 || instances == 0) {
+		return;
+	}
+	[self drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:patchCount * params.perPatch instanceCount:instances
+		baseInstance:baseInstance];
+}
+
 - (void)drawPatches:(NSUInteger)patches patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(id)patchIndexBuffer
      patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
 {
-	(void)patches; (void)patchStart; (void)patchCount; (void)patchIndexBuffer; (void)patchIndexBufferOffset; (void)instances; (void)baseInstance;
-	[self akRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
+	[self akDrawPatches:_cmd points:patches start:patchStart count:patchCount patchIndex:patchIndexBuffer patchIndexOffset:patchIndexBufferOffset
+		    cpIndex:nil cpIndexOffset:0 instances:instances baseInstance:baseInstance];
 }
 
 - (void)drawPatches:(NSUInteger)patches patchIndexBuffer:(id)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
      indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
 	(void)patches; (void)patchIndexBuffer; (void)patchIndexBufferOffset; (void)indirectBuffer; (void)indirectBufferOffset;
-	[self akRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
+	[self akRefuseDraw:_cmd what:"with its patch count read from a GPU buffer (the emulated tessellator sizes the draw when it is "
+	    "encoded); the command buffer is failed"];
 }
 
 - (void)drawIndexedPatches:(NSUInteger)patches patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(id)patchIndexBuffer
     patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset controlPointIndexBuffer:(id)controlPointIndexBuffer
  controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
 {
-	(void)patches; (void)patchStart; (void)patchCount; (void)patchIndexBuffer; (void)patchIndexBufferOffset; (void)controlPointIndexBuffer;
-	(void)controlPointIndexBufferOffset; (void)instances; (void)baseInstance;
-	[self akRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
+	if (controlPointIndexBuffer == nil) {
+		[self akRefuseDraw:_cmd what:"with no control point index buffer"];
+		return;
+	}
+	[self akDrawPatches:_cmd points:patches start:patchStart count:patchCount patchIndex:patchIndexBuffer patchIndexOffset:patchIndexBufferOffset
+		    cpIndex:controlPointIndexBuffer cpIndexOffset:controlPointIndexBufferOffset instances:instances baseInstance:baseInstance];
 }
 
 - (void)drawIndexedPatches:(NSUInteger)patches patchIndexBuffer:(id)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
@@ -1562,7 +1654,8 @@ akm_trace_draw(const void *which, const char *program, const struct hakios_metal
 {
 	(void)patches; (void)patchIndexBuffer; (void)patchIndexBufferOffset; (void)controlPointIndexBuffer; (void)controlPointIndexBufferOffset;
 	(void)indirectBuffer; (void)indirectBufferOffset;
-	[self akRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
+	[self akRefuseDraw:_cmd what:"with its patch count read from a GPU buffer (the emulated tessellator sizes the draw when it is "
+	    "encoded); the command buffer is failed"];
 }
 
 /* the mesh draws are REAL in _MTLCommandEncoder (they re-send themselves), so they are overridden rather than left to
@@ -1707,10 +1800,14 @@ akm_trace_draw(const void *which, const char *program, const struct hakios_metal
 }
 - (void)setTessellationFactorBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o instanceStride:(NSUInteger)s
 {
-	(void)b; (void)o; (void)s;
-	[self akRefuseState:"a tessellation factor buffer"];
+	_tessFactors = (AkiosMaliBuffer *)b;
+	_tessFactorOffset = o;
+	_tessFactorStride = s;
+	if (b != nil) {
+		[_akCommandBuffer akHold:b];
+	}
 }
-- (void)setTessellationFactorScale:(float)scale { (void)scale; [self akRefuseState:"a tessellation factor scale"]; }
+- (void)setTessellationFactorScale:(float)scale { _tessScale = scale; _tessScaleSet = YES; }
 - (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound
 {
 	(void)minBound; (void)maxBound;
