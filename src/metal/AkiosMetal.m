@@ -20,6 +20,7 @@
 #import "AkiosMetal.h"
 
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <mach/mach.h>
 #include <os/lock.h>
 #include <fcntl.h>
@@ -269,6 +270,167 @@ akm_caps_dump(id device, void (*say)(const char *, ...))
 }
 
 /*
+ * (11-30) boot-arg metal_rbtrace: a DIAGNOSTIC of RenderBox (SwiftUI's renderer) in this process -- each call of a few
+ * of its entry points said (the first 12 of each), then passed on unchanged. For the lock-screen clock: which way
+ * RenderBox goes (RBLayer GPU display, or its CPU path), or whether it is used at all. Nothing is changed.
+ */
+#include <mach-o/dyld.h>
+static int akm_rb_counts[24];
+#define AKM_RB_SAY(i, fmt, ...) do { if (akm_rb_counts[i]++ < 12) akios_say("rbtrace: " fmt "\n", ##__VA_ARGS__); } while (0)
+
+static void
+akm_rb_hook(Class c, BOOL meta, const char *selName, id block, IMP *orig)
+{
+	Class k = meta ? object_getClass(c) : c;
+	Method m = NULL;
+	{
+		/* ONLY a method the class defines itself: class_getInstanceMethod also finds inherited ones, and replacing
+		 * one of those replaces it for every class (an inherited -init hooked = NSObject's: every process down) */
+		unsigned n = 0;
+		Method *list = class_copyMethodList(k, &n);
+		for (unsigned i = 0; i < n; i++) {
+			if (method_getName(list[i]) == sel_registerName(selName)) {
+				m = list[i];
+				break;
+			}
+		}
+		free(list);
+	}
+	if (m == NULL) {
+		akios_say("rbtrace: %c[%s %s] not found\n", meta ? '+' : '-', class_getName(c), selName);
+		return;
+	}
+	*orig = method_setImplementation(m, imp_implementationWithBlock(block));
+}
+
+static IMP akm_rb_o[24];
+static void
+akm_rb_install(void)
+{
+	static int done;
+	Class rbl = objc_getClass("RBLayer"), rbd = objc_getClass("RBDevice"), rbdl = objc_getClass("RBDisplayList");
+	if (done || rbl == Nil || rbd == Nil) {
+		return;
+	}
+	done = 1;
+	akios_say("rbtrace: RenderBox present; hooks set\n");
+	akm_rb_hook(rbd, YES, "sharedDefaultDevice", ^id(id self) {
+		id r = ((id (*)(id, SEL))akm_rb_o[0])(self, sel_registerName("sharedDefaultDevice"));
+		AKM_RB_SAY(0, "+[RBDevice sharedDefaultDevice] -> %s", r ? "a device" : "nil");
+		if (akm_rb_counts[0] <= 4) {
+			void *frames[16];
+			int n = backtrace(frames, 16);
+			char line[1200];
+			size_t at = (size_t)snprintf(line, sizeof(line), "rbtrace:   called from:");
+			for (int i = 1; i < n && at < sizeof(line) - 64; i++) {
+				Dl_info info;
+				if (dladdr(frames[i], &info) && info.dli_fname != NULL) {
+					const char *base = strrchr(info.dli_fname, '/');
+					at += (size_t)snprintf(line + at, sizeof(line) - at, " %s+%#lx", base ? base + 1 : info.dli_fname,
+					    (unsigned long)((uintptr_t)frames[i] - (uintptr_t)info.dli_fbase));
+				}
+			}
+			akios_say("%s\n", line);
+		}
+		return r;
+	}, &akm_rb_o[0]);
+	akm_rb_hook(rbd, YES, "sharedDevice:", ^id(id self, id dev) {
+		id r = ((id (*)(id, SEL, id))akm_rb_o[1])(self, sel_registerName("sharedDevice:"), dev);
+		AKM_RB_SAY(1, "+[RBDevice sharedDevice:%s] -> %s", dev ? object_getClassName(dev) : "nil", r ? "a device" : "nil");
+		return r;
+	}, &akm_rb_o[1]);
+	akm_rb_hook(rbl, NO, "display", ^void(id self) {
+		AKM_RB_SAY(2, "-[RBLayer display] %p", self);
+		((void (*)(id, SEL))akm_rb_o[2])(self, sel_registerName("display"));
+	}, &akm_rb_o[2]);
+	akm_rb_hook(rbl, NO, "isDrawableAvailable", ^BOOL(id self) {
+		BOOL r = ((BOOL (*)(id, SEL))akm_rb_o[3])(self, sel_registerName("isDrawableAvailable"));
+		AKM_RB_SAY(3, "-[RBLayer isDrawableAvailable] %p -> %d", self, r);
+		return r;
+	}, &akm_rb_o[3]);
+	akm_rb_hook(rbl, NO, "_commandBufferError:failedBefore:", ^void(id self, id err, BOOL before) {
+		AKM_RB_SAY(4, "-[RBLayer _commandBufferError:%s failedBefore:%d]", [[err description] UTF8String] ?: "nil", before);
+		((void (*)(id, SEL, id, BOOL))akm_rb_o[4])(self, sel_registerName("_commandBufferError:failedBefore:"), err, before);
+	}, &akm_rb_o[4]);
+	akm_rb_hook(rbl, NO, "renderInContext:", ^void(id self, void *ctx) {
+		AKM_RB_SAY(5, "-[RBLayer renderInContext:] %p (CPU)", self);
+		((void (*)(id, SEL, void *))akm_rb_o[5])(self, sel_registerName("renderInContext:"), ctx);
+	}, &akm_rb_o[5]);
+	akm_rb_hook(rbl, NO, "setDevice:", ^void(id self, id dev) {
+		AKM_RB_SAY(6, "-[RBLayer setDevice:%s] %p", dev ? object_getClassName(dev) : "nil", self);
+		((void (*)(id, SEL, id))akm_rb_o[6])(self, sel_registerName("setDevice:"), dev);
+	}, &akm_rb_o[6]);
+	akm_rb_hook(rbl, NO, "rb_init", ^void(id self) {
+		AKM_RB_SAY(7, "-[RBLayer rb_init] %p (%s)", self, object_getClassName(self));
+		((void (*)(id, SEL))akm_rb_o[7])(self, sel_registerName("rb_init"));
+	}, &akm_rb_o[7]);
+	if (rbdl != Nil) {
+		akm_rb_hook(rbdl, NO, "renderInContext:options:", ^void(id self, void *ctx, id opts) {
+			AKM_RB_SAY(8, "-[RBDisplayList renderInContext:options:] (CPU)");
+			((void (*)(id, SEL, void *, id))akm_rb_o[8])(self, sel_registerName("renderInContext:options:"), ctx, opts);
+		}, &akm_rb_o[8]);
+	}
+	{
+		/* Metal's own library: the asynchronous function creations RenderBox's pipeline loader uses, each handler
+		 * wrapped to say whether (and how) it came back */
+		Class lib = objc_getClass("_MTLLibrary");
+		if (lib != Nil) {
+			akm_rb_hook(lib, NO, "newFunctionWithDescriptor:completionHandler:", ^void(id self, id d, void (^h)(id, NSError *)) {
+				NSString *n = [d respondsToSelector:@selector(name)] ? [d name] : nil;
+				AKM_RB_SAY(10, "-[MTLLibrary newFunctionWithDescriptor:%s completionHandler:] asked", n.UTF8String ?: "?");
+				((void (*)(id, SEL, id, id))akm_rb_o[10])(self, sel_registerName("newFunctionWithDescriptor:completionHandler:"), d,
+				    ^(id f, NSError *e) {
+					AKM_RB_SAY(11, "  function %s came back: %s%s%s", n.UTF8String ?: "?", f ? "a function" : "nil", e ? " -- " : "",
+					    e ? e.localizedDescription.UTF8String : "");
+					h(f, e);
+				    });
+			}, &akm_rb_o[10]);
+			akm_rb_hook(lib, NO, "newFunctionWithName:constantValues:completionHandler:", ^void(id self, NSString *n, id v, void (^h)(id, NSError *)) {
+				AKM_RB_SAY(12, "-[MTLLibrary newFunctionWithName:%s constantValues:completionHandler:] asked", n.UTF8String ?: "?");
+				((void (*)(id, SEL, id, id, id))akm_rb_o[12])(self, sel_registerName("newFunctionWithName:constantValues:completionHandler:"),
+				    n, v, ^(id f, NSError *e) {
+					AKM_RB_SAY(13, "  function %s came back: %s%s%s", n.UTF8String ?: "?", f ? "a function" : "nil", e ? " -- " : "",
+					    e ? e.localizedDescription.UTF8String : "");
+					h(f, e);
+				    });
+			}, &akm_rb_o[12]);
+		}
+	}
+	{
+		/* the clock's way under the earlier driver: -[RBDevice renderImageInRect:options:renderer:(completionQueue:handler:)]
+		 * -- and RBNullDevice's, a device that draws nothing */
+		Class nul = objc_getClass("RBNullDevice");
+		Class cls[2] = { rbd, nul };
+		for (int k = 0; k < 2; k++) {
+			if (cls[k] == Nil) continue;
+			const int slot = 14 + k * 2;
+			const char *cn = k ? "RBNullDevice" : "RBDevice";
+			akm_rb_hook(cls[k], NO, "renderImageInRect:options:renderer:", ^id(id self, CGRect r, id o, id rnd) {
+				AKM_RB_SAY(slot, "-[%s renderImageInRect:%.0fx%.0f options:renderer:] (sync)", cn, r.size.width, r.size.height);
+				return ((id (*)(id, SEL, CGRect, id, id))akm_rb_o[slot])(self, sel_registerName("renderImageInRect:options:renderer:"), r, o, rnd);
+			}, &akm_rb_o[slot]);
+			akm_rb_hook(cls[k], NO, "renderImageInRect:options:renderer:completionQueue:handler:", ^void(id self, CGRect r, id o, id rnd, id q, id h) {
+				AKM_RB_SAY(slot + 1, "-[%s renderImageInRect:%.0fx%.0f options:renderer:completionQueue:handler:] (async)", cn, r.size.width,
+				    r.size.height);
+				((void (*)(id, SEL, CGRect, id, id, id, id))akm_rb_o[slot + 1])(self,
+				    sel_registerName("renderImageInRect:options:renderer:completionQueue:handler:"), r, o, rnd, q, h);
+			}, &akm_rb_o[slot + 1]);
+		}
+	}
+	akm_rb_hook(rbl, NO, "displayWithBounds:callback:", ^void(id self, CGRect b, id cb) {
+		AKM_RB_SAY(9, "-[RBLayer displayWithBounds:%.0fx%.0f callback:]", b.size.width, b.size.height);
+		((void (*)(id, SEL, CGRect, id))akm_rb_o[9])(self, sel_registerName("displayWithBounds:callback:"), b, cb);
+	}, &akm_rb_o[9]);
+}
+
+static void
+akm_rb_image_added(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh; (void)slide;
+	akm_rb_install();
+}
+
+/*
  * (11-30) What iOS asks our objects for that they do not have: -respondsToSelector:, instancesRespondToSelector: and
  * a message to a missing method all come through +resolveInstanceMethod: first. Each class/selector pair is said once
  * ("lacks"), so the trace lists exactly which of Apple's methods the system probes for and then does without (a NO
@@ -342,6 +504,10 @@ akm_loaded(void)
 	akm_trace_open();
 	akm_handlers_ensure();
 	akm_probe_install();
+	if (akios_boot_arg("metal_rbtrace")) {
+		akm_rb_install();
+		_dyld_register_func_for_add_image(akm_rb_image_added);
+	}
 	/* (the probe's own test: one "lacks" line for this made-up selector, or the probe does not work) */
 	if (!akios_boot_arg("metal_noprobe")) {
 		Class t = objc_getClass("AkiosMaliTexture");
@@ -764,6 +930,10 @@ akm_iogpu_for(io_service_t port)
 
 - (NSString *)name
 {
+	/* (11-30) boot-arg metal_name=legacy: the earlier plug-in's name, for a test (the lock-screen clock) */
+	if (akios_boot_arg("metal_name=legacy")) {
+		return @"Adreno (hakios-metal, chip 0xb8a21020)";
+	}
 	return @"Mali-G715";
 }
 

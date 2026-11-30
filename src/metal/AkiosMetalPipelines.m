@@ -965,6 +965,15 @@ akm_compile_queue(void)
  */
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error
 {
+	if (akios_boot_arg("metal_rbtrace")) {
+		/* (11-30) the diagnostic: every render pipeline asked of this device, by label and functions */
+		static int said;
+		if (said++ < 40) {
+			akios_say("rbtrace: pipeline asked: %s (%s + %s), %lu binary archives\n", [[descriptor label] UTF8String] ?: "-",
+				  [[[descriptor vertexFunction] name] UTF8String] ?: "-", [[[descriptor fragmentFunction] name] UTF8String] ?: "-",
+				  (unsigned long)[[descriptor binaryArchives] count]);
+		}
+	}
 	SEL bitcode = sel_getUid("bitcodeData");
 	NSString *why = [self akRenderPipelineWhy:descriptor];
 	id vs, fs;

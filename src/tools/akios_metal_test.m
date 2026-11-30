@@ -1323,6 +1323,20 @@ main(int argc, char **argv)
 			    (unsigned long)dev.counterSets.count, [dev supportsFamily:MTLGPUFamilyApple4], [dev supportsFamily:MTLGPUFamilyApple6],
 			    dev.supportsFunctionPointers, dev.supportsDynamicLibraries, dev.supportsRaytracing, dev.supportsShaderBarycentricCoordinates);
 		}
+		/* E7 (11-30): does RenderBox (SwiftUI's renderer: the lock-screen clock, widgets, icons) take the system
+		 * device? +[RBDevice isSupported], +[RBDevice sharedDefaultDevice], and the MTLDevice it wraps */
+		{
+			void *rb = dlopen("/System/Library/PrivateFrameworks/RenderBox.framework/RenderBox", RTLD_NOW);
+			Class rbd = rb ? objc_getClass("RBDevice") : Nil;
+			id<MTLDevice> sys = MTLCreateSystemDefaultDevice();
+			BOOL supported = rbd && [rbd respondsToSelector:sel_registerName("isSupported")] ?
+			    ((BOOL (*)(id, SEL))objc_msgSend)(rbd, sel_registerName("isSupported")) : NO;
+			id shared = rbd ? ((id (*)(id, SEL))objc_msgSend)(rbd, sel_registerName("sharedDefaultDevice")) : nil;
+			id wrapped = shared && [shared respondsToSelector:sel_registerName("device")] ? ((id (*)(id, SEL))objc_msgSend)(shared, sel_registerName("device")) : nil;
+			printf("E7: system device %s; RenderBox %s, RBDevice isSupported %d, sharedDefaultDevice %s over %s\n",
+			    sys ? object_getClassName(sys) : "nil", rb ? "loaded" : dlerror(), supported, shared ? object_getClassName(shared) : "nil",
+			    wrapped ? object_getClassName(wrapped) : "nil");
+		}
 		CFRelease(surface);
 		printf("all steps passed\n");
 	}
