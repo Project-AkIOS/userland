@@ -5,6 +5,8 @@
  *   A2. waitUntilCompleted on the last one
  *   A3. a command buffer that signals a shared event (kernel command 3): the value set
  *   A4. an MTLEvent between two queues: the waiter held until the signal; an MTLFence made
+ *   E1-E6. a survey (said, not failed): newFunctionWithDescriptor, binary archives, residency sets, texture views from
+ *       a descriptor, indirect command buffers, counters and the newer capability answers
  *   B1-B4. buffers: contents and GPU address, 10000 made and freed, no-copy with its deallocator, private
  *   C1. blit fills and copies of odd lengths at odd offsets (the byte and the word shaders), edges untouched
  *   C2. compute: fill_id from a .metallib (hakios-metal's tools/kernels, tools/mesa/pan/mk-metallib.py) over
@@ -1074,6 +1076,81 @@ main(int argc, char **argv)
 			if (roundsOk != 8 || regsBad != 0 || touched != 0) {
 				return 28;
 			}
+		}
+		/* E (11-30): a survey of the newer and less used parts of the API, as iOS's frameworks call them (QuartzCore,
+		 * ClockKitUI, RenderBox, CoreImage: newFunctionWithDescriptor, binary archives, residency sets, texture views
+		 * from a descriptor, indirect command buffers, counters, dynamic libraries). Said, never failed: what is there. */
+		{
+			NSError *e = nil;
+			id<MTLLibrary> ca = [dev newLibraryWithURL:[NSURL fileURLWithPath:@"/akita/share/ca-share/QuartzCore-default.metallib"] error:&e];
+			MTLFunctionDescriptor *fdsc = [MTLFunctionDescriptor functionDescriptor];
+			fdsc.name = @"inplace_copy_lph";
+			e = nil;
+			id<MTLFunction> f = [ca newFunctionWithDescriptor:fdsc error:&e];
+			printf("E1: newFunctionWithDescriptor: %s%s%s\n", f ? object_getClassName(f) : "nil", e ? " -- " : "", e ? e.localizedDescription.UTF8String : "");
+
+			e = nil;
+			id<MTLBinaryArchive> ar = [dev newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&e];
+			MTLRenderPipelineDescriptor *cd = [MTLRenderPipelineDescriptor new];
+			cd.vertexFunction = [ca newFunctionWithName:@"std_vert1_lph"];
+			cd.fragmentFunction = f;
+			cd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+			NSError *e2 = nil;
+			BOOL added = ar != nil && [ar addRenderPipelineFunctionsWithDescriptor:cd error:&e2];
+			cd.binaryArchives = ar ? @[ ar ] : nil;
+			NSError *e3 = nil;
+			id<MTLRenderPipelineState> withArchive = [dev newRenderPipelineStateWithDescriptor:cd error:&e3];
+			printf("E2: binary archive %s%s%s; functions added %d%s%s; a pipeline with it %s%s%s\n", ar ? object_getClassName(ar) : "nil",
+			    e ? " -- " : "", e ? e.localizedDescription.UTF8String : "", added, e2 ? " -- " : "", e2 ? e2.localizedDescription.UTF8String : "",
+			    withArchive ? "made" : "nil", e3 && !withArchive ? " -- " : "", e3 && !withArchive ? e3.localizedDescription.UTF8String : "");
+
+			{
+				e = nil;
+				MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
+				id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rsd error:&e];
+				id<MTLBuffer> rb = [dev newBufferWithLength:65536 options:MTLResourceStorageModeShared];
+				memset(rb.contents, 0, 65536);
+				[rs addAllocation:rb];
+				[rs commit];
+				[rs requestResidency];
+				id<MTLCommandBuffer> rcb = [q commandBuffer];
+				if (rs != nil) {
+					[rcb useResidencySet:rs];
+				}
+				id<MTLBlitCommandEncoder> rbe = [rcb blitCommandEncoder];
+				[rbe fillBuffer:rb range:NSMakeRange(0, 65536) value:0x5a];
+				[rbe endEncoding];
+				[rcb commit];
+				[rcb waitUntilCompleted];
+				printf("E3: residency set %s%s%s, %lu allocations; a command buffer using it: status %ld, filled %s\n",
+				    rs ? object_getClassName(rs) : "nil", e ? " -- " : "", e ? e.localizedDescription.UTF8String : "",
+				    (unsigned long)rs.allocationCount, (long)rcb.status, ((uint8_t *)rb.contents)[65535] == 0x5a ? "right" : "WRONG");
+			}
+
+			MTLTextureDescriptor *vtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16
+			    mipmapped:YES];
+			id<MTLTexture> vt = [dev newTextureWithDescriptor:vtd];
+			MTLTextureViewDescriptor *vd = [MTLTextureViewDescriptor new];
+			vd.pixelFormat = MTLPixelFormatBGRA8Unorm;
+			vd.textureType = MTLTextureType2D;
+			vd.levelRange = NSMakeRange(1, 2);
+			vd.sliceRange = NSMakeRange(0, 1);
+			id<MTLTexture> view = [vt newTextureViewWithDescriptor:vd];
+			printf("E4: texture view from a descriptor: %s, format %lu, %lux%lu, %lu levels (80, 8x8, 2 expected)\n",
+			    view ? object_getClassName(view) : "nil", (unsigned long)view.pixelFormat, (unsigned long)view.width,
+			    (unsigned long)view.height, (unsigned long)view.mipmapLevelCount);
+
+			MTLIndirectCommandBufferDescriptor *icbd = [MTLIndirectCommandBufferDescriptor new];
+			icbd.commandTypes = MTLIndirectCommandTypeDraw;
+			icbd.maxVertexBufferBindCount = 4;
+			icbd.maxFragmentBufferBindCount = 4;
+			id<MTLIndirectCommandBuffer> icb = [dev newIndirectCommandBufferWithDescriptor:icbd maxCommandCount:16 options:0];
+			printf("E5: indirect command buffer: %s\n", icb ? object_getClassName(icb) : "nil");
+
+			printf("E6: counter sets: %lu; supportsFamily Apple4 (tile shading) %d, Apple6 %d; supportsFunctionPointers %d, "
+			    "supportsDynamicLibraries %d, supportsRaytracing %d, supportsShaderBarycentricCoordinates %d\n",
+			    (unsigned long)dev.counterSets.count, [dev supportsFamily:MTLGPUFamilyApple4], [dev supportsFamily:MTLGPUFamilyApple6],
+			    dev.supportsFunctionPointers, dev.supportsDynamicLibraries, dev.supportsRaytracing, dev.supportsShaderBarycentricCoordinates);
 		}
 		CFRelease(surface);
 		printf("all steps passed\n");

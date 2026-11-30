@@ -785,6 +785,35 @@ akm_iogpu_for(io_service_t port)
 	return [self newCommandQueueWithDescriptor:descriptor];
 }
 
+/* (11-30) Residency sets (MTLResidencySet, iOS 18; QuartzCore, MetalKit, VectorKit ... make them): _MTLDevice's
+ * -newResidencySetWithDescriptor:error: inits what the vendor's -allocResidencySet hands it, nil without one (so it
+ * answered nil here). IOGPU's class does the work; the vendor gives it zeroed resource args, as AGX does. Every
+ * resource of this device is mapped for the GPU while it lives, so residency asks nothing more of the kernel. */
+- (id)allocResidencySet
+{
+	return [AkiosMaliResidencySet alloc];
+}
+
+/* (11-30) Indirect command buffers are not served yet: nil, as Metal answers for what a device cannot make (it was an
+ * unrecognised selector -- the caller died). _MTLDevice's public form calls the maxCount: one. */
+- (id)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor maxCount:(NSUInteger)count
+    options:(MTLResourceOptions)options
+{
+	static int said;
+
+	if (said++ < 4) {
+		akios_say("refused: an indirect command buffer (types %#lx, %lu commands): not served yet; nil\n",
+			  (unsigned long)[descriptor commandTypes], (unsigned long)count);
+	}
+	return nil;
+}
+
+- (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+    maxCommandCount:(NSUInteger)count options:(MTLResourceOptions)options
+{
+	return [self newIndirectCommandBufferWithDescriptor:descriptor maxCount:count options:options];
+}
+
 /*
  * Buffers: IOGPU's resources (selector 8), made by IOGPUMetalBuffer's initialiser with our (empty, for now) vendor tail
  * after its 0x58-byte header; contents, gpuAddress, purgeability, residency and freeing are IOGPU's. Private storage
@@ -1199,6 +1228,21 @@ akm_res_offset(void)
 {
 	(void)descriptor;
 	return [self computeCommandEncoder];
+}
+
+@end
+
+@implementation AkiosMaliResidencySet
+
+- (instancetype)initWithDevice:(id)device descriptor:(MTLResidencySetDescriptor *)descriptor
+{
+	uint8_t args[AKIOS_RESOURCE_ARGS_SIZE] = { 0 };
+
+	self = [super initWithDevice:device descriptor:descriptor args:args argsSize:sizeof(args)];
+	if (self == nil) {
+		akios_say("refused: a residency set: IOGPU's initialiser answered nil\n");
+	}
+	return self;
 }
 
 @end

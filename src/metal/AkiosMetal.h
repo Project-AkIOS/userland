@@ -36,6 +36,16 @@ extern io_connect_t IOGPUDeviceGetConnect(void *device);
 - (NSUInteger)length;
 @end
 
+/* (11-30) iOS 18's residency sets: IOGPU's class, made by the vendor's -allocResidencySet (AGX: zeroed args of its
+ * size); -[_MTLDevice newResidencySetWithDescriptor:error:] inits what that returns with -initWithDevice:descriptor: */
+@interface IOGPUMetalResidencySet : NSObject
+- (instancetype)initWithDevice:(id)device descriptor:(MTLResidencySetDescriptor *)descriptor args:(void *)args argsSize:(uint32_t)argsSize;
+@end
+
+@interface AkiosMaliResidencySet : IOGPUMetalResidencySet
+- (instancetype)initWithDevice:(id)device descriptor:(MTLResidencySetDescriptor *)descriptor;
+@end
+
 @interface IOGPUMetalTexture : IOGPUMetalResource
 /* (AGX's call shape, 24782c67c; every integer passed as 64 bits, which a 32-bit parameter reads as well) */
 - (instancetype)initWithDevice:(id)device descriptor:(MTLTextureDescriptor *)descriptor sysMemSize:(NSUInteger)sysMemSize
