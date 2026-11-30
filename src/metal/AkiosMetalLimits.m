@@ -52,6 +52,17 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	return (NSUInteger)profile;
 }
 
+/*
+ * (11-30) Apple3's table answers YES to these, which the Mali core does not serve yet; each NO keeps callers off a path
+ * that would be refused (driver-coverage.md DEFERRED lists them):
+ *   extended-range 10-bit formats -- CoreAnimation then backs layers with two-plane XR10 surfaces (formats 542, 550:
+ *     colour plus a separate alpha plane), which emptied Control Center and blacked the widgets;
+ *   3D ASTC (2D ASTC is served); comparison samplers (refused by the core's sampler).
+ */
+- (BOOL)supportsExtendedXR10Formats { return NO; }
+- (BOOL)supports3DASTCTextures { return NO; }
+- (BOOL)supportsSamplerCompareFunction { return NO; }
+
 /* (a 2D multisample texture is made of 4 samples, 2 served as 4: the core's) */
 - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount
 {
