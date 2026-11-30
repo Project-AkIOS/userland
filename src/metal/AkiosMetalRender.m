@@ -1586,16 +1586,18 @@ akm_trace_draw(const void *which, const char *program, const struct hakios_metal
 	[self akRefuseDraw:_cmd what:"has no mesh or object stages; the command buffer is failed"];
 }
 
+/* (11-30) an indirect command buffer's commands, replayed here (AkiosMetalIndirect.m) */
 - (void)executeCommandsInBuffer:(id)icb withRange:(NSRange)range
 {
-	(void)icb; (void)range;
-	[self akRefuseDraw:_cmd what:"has no indirect command buffers (the GPU reads no draw arguments here); the command buffer is failed"];
+	[_akCommandBuffer akHold:icb];
+	akios_icb_replay(self, icb, range, YES);
 }
 
 - (void)executeCommandsInBuffer:(id)icb indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
 	(void)icb; (void)indirectBuffer; (void)indirectBufferOffset;
-	[self akRefuseDraw:_cmd what:"has no indirect command buffers (the GPU reads no draw arguments here); the command buffer is failed"];
+	[self akRefuseDraw:_cmd what:"with the range in a GPU buffer (the commands are replayed by the processor at encoding, before the "
+	    "GPU writes the range); the command buffer is failed"];
 }
 
 /*

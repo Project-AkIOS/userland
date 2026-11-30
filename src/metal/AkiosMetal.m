@@ -794,25 +794,7 @@ akm_iogpu_for(io_service_t port)
 	return [AkiosMaliResidencySet alloc];
 }
 
-/* (11-30) Indirect command buffers are not served yet: nil, as Metal answers for what a device cannot make (it was an
- * unrecognised selector -- the caller died). _MTLDevice's public form calls the maxCount: one. */
-- (id)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor maxCount:(NSUInteger)count
-    options:(MTLResourceOptions)options
-{
-	static int said;
 
-	if (said++ < 4) {
-		akios_say("refused: an indirect command buffer (types %#lx, %lu commands): not served yet; nil\n",
-			  (unsigned long)[descriptor commandTypes], (unsigned long)count);
-	}
-	return nil;
-}
-
-- (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
-    maxCommandCount:(NSUInteger)count options:(MTLResourceOptions)options
-{
-	return [self newIndirectCommandBufferWithDescriptor:descriptor maxCount:count options:options];
-}
 
 /*
  * Buffers: IOGPU's resources (selector 8), made by IOGPUMetalBuffer's initialiser with our (empty, for now) vendor tail

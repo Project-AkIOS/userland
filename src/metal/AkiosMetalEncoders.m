@@ -383,6 +383,27 @@ akm_blit_usage(const char *what)
 	[super endEncoding];   /* (the base retained the command buffer in its initialiser and gives it back here) */
 }
 
+/* (11-30) indirect command buffers are processor memory here: reset and copy act at encoding, which is when their
+ * commands are read too (a blit that edits an ICB after a replay was encoded does not reach that replay) */
+- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range
+{
+	[_akCommandBuffer akHold:buffer];
+	akios_icb_reset(buffer, range);
+}
+
+- (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source sourceRange:(NSRange)range
+		      destination:(id<MTLIndirectCommandBuffer>)destination destinationIndex:(NSUInteger)index
+{
+	[_akCommandBuffer akHold:source];
+	[_akCommandBuffer akHold:destination];
+	akios_icb_copy(source, range, destination, index);
+}
+
+- (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range
+{
+	(void)buffer; (void)range;      /* (nothing to optimise: the commands are replayed as they are) */
+}
+
 @end
 
 /* ============================================================================================================
@@ -593,6 +614,19 @@ akm_blit_usage(const char *what)
 		    g[0], g[1], g[2], t[0], t[1], t[2], hakios_metal_error());
 		hakios_metal_cb_refuse(cb, hakios_metal_error());
 	}
+}
+
+/* (11-30) an indirect command buffer's compute commands, replayed here (AkiosMetalIndirect.m) */
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)range
+{
+	[_akCommandBuffer akHold:icb];
+	akios_icb_replay(self, icb, range, NO);
+}
+
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset
+{
+	(void)icb; (void)buffer; (void)offset;
+	[self akRefuse:@"executeCommandsInBuffer: with the range in a GPU buffer (commands are replayed by the processor at encoding)"];
 }
 
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads

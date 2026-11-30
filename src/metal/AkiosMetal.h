@@ -42,6 +42,11 @@ extern io_connect_t IOGPUDeviceGetConnect(void *device);
 - (instancetype)initWithDevice:(id)device descriptor:(MTLResidencySetDescriptor *)descriptor args:(void *)args argsSize:(uint32_t)argsSize;
 @end
 
+/* (11-30) indirect command buffers, emulated (AkiosMetalIndirect.m) */
+void akios_icb_replay(id encoder, id icb, NSRange range, BOOL render);
+void akios_icb_reset(id icb, NSRange range);
+void akios_icb_copy(id from, NSRange range, id to, NSUInteger at);
+
 @interface AkiosMaliResidencySet : IOGPUMetalResidencySet
 - (instancetype)initWithDevice:(id)device descriptor:(MTLResidencySetDescriptor *)descriptor;
 @end

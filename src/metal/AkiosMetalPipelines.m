@@ -903,8 +903,7 @@ akm_set_vertex_descriptor(hakios_metal_program *program, MTLVertexDescriptor *vd
 		return @"preloaded dynamic libraries are not served";
 	}
 	if ([d supportIndirectCommandBuffers]) {
-		AK_ONCE("a render pipeline was asked to support indirect command buffers; the flag is kept by Metal's base class, and the "
-			"encoder refuses -executeCommandsInBuffer: by name\n");
+		AK_ONCE("a render pipeline supports indirect command buffers (replayed by the processor: AkiosMetalIndirect.m)\n");
 	}
 	if ([[d binaryArchives] count] != 0) {
 		AK_ONCE("a render pipeline descriptor carries %lu binary archives; none is consulted, the AIR is compiled here\n",

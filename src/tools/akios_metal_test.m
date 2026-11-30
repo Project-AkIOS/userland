@@ -5,6 +5,7 @@
  *   A2. waitUntilCompleted on the last one
  *   A3. a command buffer that signals a shared event (kernel command 3): the value set
  *   A4. an MTLEvent between two queues: the waiter held until the signal; an MTLFence made
+ *   C2i / D1i. fill_id and the triangle through indirect command buffers (compute, render)
  *   E1-E6. a survey (said, not failed): newFunctionWithDescriptor, binary archives, residency sets, texture views from
  *       a descriptor, indirect command buffers, counters and the newer capability answers
  *   B1-B4. buffers: contents and GPU address, 10000 made and freed, no-copy with its deallocator, private
@@ -468,6 +469,45 @@ main(int argc, char **argv)
 				return 12;
 			}
 		}
+		/* C2i (11-30): fill_id through a compute indirect command buffer (own pipeline and buffers) */
+		{
+			MTLComputePipelineDescriptor *cpd = [MTLComputePipelineDescriptor new];
+			cpd.computeFunction = fn;
+			cpd.supportIndirectCommandBuffers = YES;
+			id<MTLComputePipelineState> ifill = [dev newComputePipelineStateWithDescriptor:cpd options:0 reflection:nil error:&error];
+			id<MTLBuffer> ia = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+			id<MTLBuffer> ic = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+			memset(ia.contents, 0xee, 4096);
+			*(uint32_t *)ic.contents = 0x77;
+			MTLIndirectCommandBufferDescriptor *icd = [MTLIndirectCommandBufferDescriptor new];
+			icd.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+			icd.inheritPipelineState = NO;
+			icd.inheritBuffers = NO;
+			icd.maxKernelBufferBindCount = 2;
+			id<MTLIndirectCommandBuffer> icb = [dev newIndirectCommandBufferWithDescriptor:icd maxCommandCount:2 options:0];
+			id<MTLIndirectComputeCommand> k0 = [icb indirectComputeCommandAtIndex:0];
+			[k0 setComputePipelineState:ifill];
+			[k0 setKernelBuffer:ia offset:0 atIndex:0];
+			[k0 setKernelBuffer:ic offset:0 atIndex:1];
+			[k0 concurrentDispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+			id<MTLCommandBuffer> cbi = [q commandBuffer];
+			id<MTLComputeCommandEncoder> cei = [cbi computeCommandEncoder];
+			[cei useResource:icb usage:MTLResourceUsageRead];
+			[cei executeCommandsInBuffer:icb withRange:NSMakeRange(0, 2)];
+			[cei endEncoding];
+			[cbi commit];
+			[cbi waitUntilCompleted];
+			const uint32_t *w = ia.contents;
+			unsigned ok = 0, past = 1;
+			for (uint32_t i = 0; i < 128; i++) ok += w[i] == i * 0x9E3779B1u + 0x77u;
+			for (unsigned i = 128; i < 1024; i++) past = past && w[i] == 0xeeeeeeeeu;
+			printf("C2i: compute indirect command buffer %s, pipeline supports ICBs %d: status %ld (%s), %u of 128 written, past %s\n",
+			    icb ? object_getClassName(icb) : "nil", ifill.supportIndirectCommandBuffers, (long)cbi.status, cb_error(cbi), ok,
+			    past ? "untouched" : "CHANGED");
+			if (icb == nil || cbi.status != MTLCommandBufferStatusCompleted || ok != 128 || !past) {
+				return 13;
+			}
+		}
 
 		/* C3: textures written, copied and sampled by kernels; a blit round trip through a texture */
 		{
@@ -736,6 +776,42 @@ main(int argc, char **argv)
 		    (long)d1.status, cb_error(d1), tl, bl, br, tr);
 		if (d1.status != MTLCommandBufferStatusCompleted || tl != 'b' || bl != 'r' || br != 'g' || tr != 'k') {
 			return 21;
+		}
+		/* D1i (11-30): the same triangle through an indirect command buffer (own pipeline, a draw at index 1 of 4; the
+		 * others empty or reset) -- the same four probes */
+		{
+			MTLIndirectCommandBufferDescriptor *icd = [MTLIndirectCommandBufferDescriptor new];
+			icd.commandTypes = MTLIndirectCommandTypeDraw;
+			icd.inheritPipelineState = NO;
+			icd.inheritBuffers = YES;
+			icd.maxVertexBufferBindCount = 0;
+			icd.maxFragmentBufferBindCount = 0;
+			id<MTLIndirectCommandBuffer> icb = [dev newIndirectCommandBufferWithDescriptor:icd maxCommandCount:4 options:0];
+			id<MTLIndirectRenderCommand> c1 = [icb indirectRenderCommandAtIndex:1];
+			[c1 setRenderPipelineState:tri];
+			[c1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1 baseInstance:0];
+			id<MTLIndirectRenderCommand> c2 = [icb indirectRenderCommandAtIndex:2];
+			[c2 setRenderPipelineState:tri];
+			[c2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:3 vertexCount:3 instanceCount:1 baseInstance:0];
+			[c2 reset];
+			MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+			d.colorAttachments[0].texture = st;
+			d.colorAttachments[0].loadAction = MTLLoadActionClear;
+			d.colorAttachments[0].storeAction = MTLStoreActionStore;
+			d.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+			id<MTLCommandBuffer> cb = [q commandBuffer];
+			id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:d];
+			[re useResource:icb usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+			[re executeCommandsInBuffer:icb withRange:NSMakeRange(0, 4)];
+			[re endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+			char itl = at(2, 12), ibl = at(2, RH - 3), ibr = at(RW - 10, RH - 3), itr = at(RW - 3, 2);
+			printf("D1i: indirect command buffer %s: status %ld (%s); top-left %c (b), bottom-left %c (r), bottom-right %c (g), "
+			    "top-right %c (k)\n", icb ? object_getClassName(icb) : "nil", (long)cb.status, cb_error(cb), itl, ibl, ibr, itr);
+			if (icb == nil || cb.status != MTLCommandBufferStatusCompleted || itl != 'b' || ibl != 'r' || ibr != 'g' || itr != 'k') {
+				return 29;
+			}
 		}
 		id<MTLCommandBuffer> d2 = pass(st, MTLLoadActionLoad, MTLClearColorMake(1, 1, 1, 1), 3);
 		char tl2 = at(2, 12), tr2 = at(RW - 3, 2);

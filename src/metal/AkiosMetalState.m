@@ -60,6 +60,7 @@ akios_next_id(void)
 	__weak AkiosMaliDevice *_akDevice;
 	hakios_metal_kernel *_akCore;
 	NSString *_akLabel;
+	BOOL _akICB;                    /* the descriptor asked for indirect command buffers */
 }
 
 + (void)load
@@ -77,6 +78,7 @@ akios_next_id(void)
 	_akDevice = device;
 	_akCore = kernel;
 	_akLabel = [[descriptor label] copy];
+	_akICB = [descriptor isKindOfClass:[MTLComputePipelineDescriptor class]] && [(MTLComputePipelineDescriptor *)descriptor supportIndirectCommandBuffers];
 	return self;
 }
 
@@ -91,7 +93,7 @@ akios_next_id(void)
 - (NSUInteger)staticThreadgroupMemoryLength { return hakios_metal_kernel_threadgroup_memory(_akCore); }
 - (id)device { return _akDevice; }
 - (NSString *)label { return _akLabel; }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (BOOL)supportIndirectCommandBuffers { return _akICB; }   /* (11-30: served, replayed by the processor) */
 - (MTLForwardProgressUsage)forwardProgressUsage { return (MTLForwardProgressUsage)0; }
 
 @end
