@@ -4,6 +4,7 @@
  *   A1. 1000 empty command buffers: completion handlers in commit order, all Completed
  *   A2. waitUntilCompleted on the last one
  *   A3. a command buffer that signals a shared event (kernel command 3): the value set
+ *   A4. an MTLEvent between two queues: the waiter held until the signal; an MTLFence made
  *   B1-B4. buffers: contents and GPU address, 10000 made and freed, no-copy with its deallocator, private
  *   C1. blit fills and copies of odd lengths at odd offsets (the byte and the word shaders), edges untouched
  *   C2. compute: fill_id from a .metallib (hakios-metal's tools/kernels, tools/mesa/pan/mk-metallib.py) over
@@ -304,6 +305,28 @@ main(int argc, char **argv)
 		    ev.signaledValue, (long)cb.status);
 		if (ev.signaledValue != 42) {
 			return 4;
+		}
+		/* A4 (11-30): an MTLEvent between two queues (IOGPU selectors 19/20, kernel commands 5 and 6): a command buffer of
+		 * queue 2 that waits for value 1 stays pending until queue 1's signals it; and an MTLFence is made (17/18) */
+		{
+			id<MTLEvent> mev = [dev newEvent];
+			id<MTLFence> fence = [dev newFence];
+			id<MTLCommandQueue> q2 = [dev newCommandQueue];
+			id<MTLCommandBuffer> waiter = [q2 commandBuffer];
+			[waiter encodeWaitForEvent:mev value:1];
+			[waiter commit];
+			usleep(300000);
+			const long before = (long)waiter.status;
+			id<MTLCommandBuffer> signaller = [q commandBuffer];
+			[signaller encodeSignalEvent:mev value:1];
+			[signaller commit];
+			[waiter waitUntilCompleted];
+			printf("A4: event %s, fence %s; the waiter's status %ld before the signal (2 committed / 3 scheduled expected), %ld "
+			    "after (4)\n", mev ? object_getClassName(mev) : "nil", fence ? object_getClassName(fence) : "nil", before,
+			    (long)waiter.status);
+			if (mev == nil || fence == nil || before >= MTLCommandBufferStatusCompleted || waiter.status != MTLCommandBufferStatusCompleted) {
+				return 41;
+			}
 		}
 		/* B1: contents and GPU address */
 		id<MTLBuffer> b = [dev newBufferWithLength:100000 options:MTLResourceStorageModeShared];

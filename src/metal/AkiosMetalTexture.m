@@ -128,6 +128,28 @@ akios_layered(unsigned type)
 	return view;
 }
 
+/* (11-30) iOS 26's form: a view described by an MTLTextureViewDescriptor (format, type, level and slice ranges,
+ * swizzle) -- the same view as the four-argument form with a swizzle */
+- (id<MTLTexture>)newTextureViewWithDescriptor:(MTLTextureViewDescriptor *)descriptor
+{
+	if (descriptor == nil) {
+		akios_say("refused: a texture view with no descriptor\n");
+		return nil;
+	}
+	/* (a field left empty -- invalid format, a range of length 0 -- takes this texture's own: format, every level and
+	 * slice from the range's start) */
+	MTLTextureSwizzleChannels swizzle = [descriptor swizzle];
+	const MTLPixelFormat format = [descriptor pixelFormat] != MTLPixelFormatInvalid ? [descriptor pixelFormat] : [self pixelFormat];
+	NSRange levels = [descriptor levelRange], slices = [descriptor sliceRange];
+	const NSUInteger allSlices = akios_layered((unsigned)[self textureType]) ? MAX(hakios_metal_texture_depth(_akCore), 1u) : 1;
+	if (levels.length == 0 && levels.location < [self mipmapLevelCount]) levels.length = [self mipmapLevelCount] - levels.location;
+	if (slices.length == 0 && slices.location < allSlices) slices.length = allSlices - slices.location;
+	id<MTLTexture> view = [self akViewWithPixelFormat:format type:[descriptor textureType] levels:levels slices:slices swizzle:&swizzle];
+
+	akios_texture_note("view", view, nil, [self iosurface], [self iosurfacePlane], __builtin_return_address(0));
+	return view;
+}
+
 - (BOOL)akWrap:(hakios_metal_device *)core layout:(const struct hakios_metal_texture_layout *)layout
 {
 	uint64_t gpu = [self gpuAddress];

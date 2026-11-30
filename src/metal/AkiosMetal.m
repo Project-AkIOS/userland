@@ -230,6 +230,109 @@ akm_notes_begin(void)
 	clock_gettime(CLOCK_MONOTONIC, &akm_t0);
 }
 
+/* (11-30) every capability answer of this device, said once in backboardd: each method of its class chain that takes
+ * no argument, returns a BOOL / integer / float, and whose name asks a capability (supports*, *Supported, *Tier,
+ * max*, min*, has*, is*, *Alignment*, *Count, *Size, *Length); compared between the two plug-ins (boot-arg
+ * metal_capsdump). */
+static void
+akm_caps_dump(id device, void (*say)(const char *, ...))
+{
+	NSMutableDictionary *seen = [NSMutableDictionary dictionary];
+	NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:
+	    @"^(supports|max|min|has|is|are|recommended|sparse|argumentBuffers|readWrite|location|peerCount|gpu|barycentric|programmable|query)|Supported$|Tier$|Alignment|Count$|Size$|Length$|Bytes$"
+	    options:0 error:nil];
+	for (Class c = object_getClass(device); c != Nil && c != [NSObject class]; c = class_getSuperclass(c)) {
+		unsigned n = 0;
+		Method *list = class_copyMethodList(c, &n);
+		for (unsigned i = 0; i < n; i++) {
+			SEL sel = method_getName(list[i]);
+			NSString *name = NSStringFromSelector(sel);
+			if ([name containsString:@":"] || [name hasPrefix:@"_"] || seen[name] != nil || method_getNumberOfArguments(list[i]) != 2) continue;
+			if ([re numberOfMatchesInString:name options:0 range:NSMakeRange(0, name.length)] == 0) continue;
+			char rt[16] = { 0 };
+			method_getReturnType(list[i], rt, sizeof(rt));
+			IMP imp = method_getImplementation(list[i]);
+			NSString *value = nil;
+			switch (rt[0]) {
+			case 'B': case 'c': case 'C': value = [NSString stringWithFormat:@"%d", (int)((BOOL (*)(id, SEL))imp)(device, sel)]; break;
+			case 'i': case 'I': case 's': case 'S': value = [NSString stringWithFormat:@"%u", ((unsigned (*)(id, SEL))imp)(device, sel)]; break;
+			case 'q': case 'Q': case 'l': case 'L': value = [NSString stringWithFormat:@"%llu", (unsigned long long)((uint64_t (*)(id, SEL))imp)(device, sel)]; break;
+			case 'f': value = [NSString stringWithFormat:@"%g", ((float (*)(id, SEL))imp)(device, sel)]; break;
+			case 'd': value = [NSString stringWithFormat:@"%g", ((double (*)(id, SEL))imp)(device, sel)]; break;
+			default: continue;
+			}
+			seen[name] = value;
+			say("caps: %s = %s (%s)\n", name.UTF8String, value.UTF8String, class_getName(c));
+		}
+		free(list);
+	}
+}
+
+/*
+ * (11-30) What iOS asks our objects for that they do not have: -respondsToSelector:, instancesRespondToSelector: and
+ * a message to a missing method all come through +resolveInstanceMethod: first. Each class/selector pair is said once
+ * ("lacks"), so the trace lists exactly which of Apple's methods the system probes for and then does without (a NO
+ * there is a path quietly not taken). Boot-arg metal_noprobe: off.
+ */
+static const char *const akm_probe_classes[] = {
+	"AkiosMaliDevice", "AkiosMaliCommandQueue", "AkiosMaliCommandBuffer", "AkiosMaliRenderEncoder", "AkiosMaliComputeEncoder",
+	"AkiosMaliBlitEncoder", "AkiosMaliParallelRenderEncoder", "AkiosMaliBuffer", "AkiosMaliTexture", "AkiosMaliHeap",
+	"AkiosMaliRenderPipelineState", "AkiosMaliComputePipelineState", "AkiosMaliDepthStencilState", "AkiosMaliSamplerState",
+	"AkiosMaliArgumentEncoder", "AkiosMaliArgument", "AkiosMaliRenderReflection",
+};
+
+static BOOL
+akm_probe_resolve(Class self, SEL cmd, SEL sel)
+{
+	static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+	static CFMutableSetRef seen;
+	static unsigned said;
+	char key[256];
+	const char *name = sel_getName(sel);
+
+	(void)cmd;
+	snprintf(key, sizeof(key), "%s %s", class_getName(self), name);
+	os_unfair_lock_lock(&lock);
+	if (seen == NULL) {
+		seen = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
+	}
+	CFStringRef k = CFStringCreateWithCString(NULL, key, kCFStringEncodingUTF8);
+	const BOOL fresh = k != NULL && !CFSetContainsValue(seen, k) && said < 600;
+	if (fresh) {
+		CFSetAddValue(seen, k);
+		said++;
+	}
+	if (k != NULL) {
+		CFRelease(k);
+	}
+	os_unfair_lock_unlock(&lock);
+	if (fresh && name[0] != '_' && strncmp(name, "accessibility", 13) != 0) {
+		void *caller = __builtin_return_address(0);
+		Dl_info info;
+		const char *from = dladdr(caller, &info) && info.dli_fname ? strrchr(info.dli_fname, '/') : NULL;
+		akios_say("lacks: %s -%s (asked from %s)\n", class_getName(self), name, from ? from + 1 : "?");
+	}
+	Class up = class_getSuperclass(self);
+	BOOL (*super_resolve)(Class, SEL, SEL) = (BOOL (*)(Class, SEL, SEL))method_getImplementation(
+	    class_getClassMethod(up, @selector(resolveInstanceMethod:)));
+	return super_resolve != NULL ? super_resolve(up, @selector(resolveInstanceMethod:), sel) : NO;
+}
+
+static void
+akm_probe_install(void)
+{
+	if (akios_boot_arg("metal_noprobe")) {
+		return;
+	}
+	for (size_t i = 0; i < sizeof(akm_probe_classes) / sizeof(akm_probe_classes[0]); i++) {
+		Class c = objc_getClass(akm_probe_classes[i]);
+		if (c != Nil) {
+			/* (on the metaclass: replaces nothing of ours, overrides the inherited one for this class only) */
+			class_addMethod(object_getClass(c), @selector(resolveInstanceMethod:), (IMP)akm_probe_resolve, "c@::");
+		}
+	}
+}
+
 __attribute__((constructor)) static void
 akm_loaded(void)
 {
@@ -238,6 +341,14 @@ akm_loaded(void)
 
 	akm_trace_open();
 	akm_handlers_ensure();
+	akm_probe_install();
+	/* (the probe's own test: one "lacks" line for this made-up selector, or the probe does not work) */
+	if (!akios_boot_arg("metal_noprobe")) {
+		Class t = objc_getClass("AkiosMaliTexture");
+		if (t != Nil) {
+			(void)[t instancesRespondToSelector:sel_registerName("akiosProbeSelfTest")];
+		}
+	}
 	n = snprintf(line, sizeof(line), "AkiosMetal: %s: the bundle is loaded in process %d (uid %d); this trace: %s\n", getprogname(),
 	    getpid(), getuid(), akm_trace_path[0] ? akm_trace_path : "none could be opened");
 	write(2, line, (size_t)n);
@@ -613,6 +724,26 @@ akm_iogpu_for(io_service_t port)
 	}
 	akm_functions_encode_from_metadata();
 	akm_library_stand_ins();
+	{
+		/* (11-30) does Metal Performance Shaders take this device? (MPSSupportsMTLDevice: what MPS's kernels ask before
+		 * anything; a NO makes the blur/glass paths of SpringBoard's poster quietly give up.) Only in a process that
+		 * has MPS loaded already, 3 s on, so nothing is loaded for it. */
+		__weak id me = self;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			void *mps = dlopen("/System/Library/Frameworks/MetalPerformanceShaders.framework/MetalPerformanceShaders", RTLD_NOLOAD | RTLD_LAZY);
+			BOOL (*supports)(id) = mps != NULL ? (BOOL (*)(id))dlsym(mps, "MPSSupportsMTLDevice") : NULL;
+			id dev = me;
+			if (dev != nil && akios_boot_arg("metal_capsdump") && strcmp(getprogname(), "backboardd") == 0) {
+				static int dumped;
+				if (!dumped++) akm_caps_dump(dev, (void (*)(const char *, ...))akios_say);
+			}
+			if (supports != NULL && dev != nil) {
+				akios_say("Metal Performance Shaders %s this device (MPSSupportsMTLDevice)\n", supports(dev) ? "TAKES" : "does NOT take");
+			} else {
+				akios_say("Metal Performance Shaders: %s\n", mps == NULL ? "not loaded in this process" : "no MPSSupportsMTLDevice");
+			}
+		});
+	}
 	return self;
 }
 
@@ -971,6 +1102,14 @@ akm_res_offset(void)
 			_tail.length = length;
 		}
 	}
+	/* (11-30) the first command buffers of a process, committed and completed, said (a process whose rendering stops
+	 * after its first one: did that one ever come back?) */
+	static uint32_t committed;
+	const uint32_t c = __atomic_add_fetch(&committed, 1, __ATOMIC_RELAXED);
+	if (c <= 6) {
+		akios_say("command buffer %u (%s) committed: stream %u bytes\n", c, [[(id<MTLCommandBuffer>)self label] UTF8String] ?: "no label",
+			  _tail.length);
+	}
 	[super commit];
 }
 
@@ -992,6 +1131,14 @@ akm_res_offset(void)
 
 			error = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
 			    userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"AkiosMetal: %s", why ? why : "refused"] }];
+		}
+	}
+	{
+		static uint32_t completed;
+		const uint32_t c = __atomic_add_fetch(&completed, 1, __ATOMIC_RELAXED);
+		if (c <= 6) {
+			akios_say("command buffer completion %u (%s)%s\n", c, [[(id<MTLCommandBuffer>)self label] UTF8String] ?: "no label",
+				  error != nil ? ", in error" : "");
 		}
 	}
 	if (error != nil) {
