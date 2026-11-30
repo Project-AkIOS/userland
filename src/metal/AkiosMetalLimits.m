@@ -35,7 +35,10 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 		char args[1024] = { 0 };
 		size_t size = sizeof(args) - 1;
 		const char *at;
-		long chosen = strncmp(getprogname(), "com.apple.WebKit", 16) == 0 ? 4 : 1;
+		/* (11-30) 4 (Apple3) for every process: render ICBs and tessellation are served now (emulated), and what else
+		 * Apple3 promises is to be found by the logs of its users -- alpha testing, by the tester's choice. Boot-arg
+		 * metal_profile=1: the earlier Apple1/Apple2 answers */
+		long chosen = 4;
 
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_profile=")) != NULL) {
 			long n = strtol(at + strlen("metal_profile="), NULL, 10);
