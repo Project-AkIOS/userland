@@ -1067,6 +1067,14 @@ akm_compile_queue(void)
 			/* (a slow pipeline's time by step, 11-10: the uber pipelines took 1-3 s even with the core's cache found) */
 			akios_say("pipeline %s + %s: %llu ms in all -- bitcode %llu, the core (compile or cache) %llu\n", [[vs name] UTF8String],
 				 [[fs name] UTF8String], akm_ms_since(tBitcode), akm_ms_since(tBitcode) - akm_ms_since(tCore), akm_ms_since(tCore));
+			{
+				unsigned found, missing, bad, unwritten;
+				const char *dir = hakios_metal_cache_stats(&found, &missing, &bad, &unwritten);
+				akios_say("  shader cache %s so far: %u found, %u not there, %u not whole, %u not written\n", dir, found, missing, bad,
+					  unwritten);
+				akios_say("  last miss: %s\n", hakios_metal_cache_last_miss());
+				AK_ONCE("  cache directories: %s\n", hakios_metal_cache_tried());
+			}
 		}
 		if (program != NULL) {
 		}

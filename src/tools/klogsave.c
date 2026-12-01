@@ -98,6 +98,11 @@ main(void)
 	static char last[MARK];
 	size_t last_len = 0;
 
+	/* (12-01) the Metal driver's shader cache for processes that are not mobile's (iconservicesagent, uid 276, home
+	 * /var/empty): a directory every user may write, kept across boots -- /private/var/tmp is emptied at each one, and
+	 * such a process compiled its uber pipelines again every boot (~15 s each). metal/src/mali/mali_programs.cpp. */
+	mkdir("/private/var/db/akios-metal-cache", 01777);
+	chmod("/private/var/db/akios-metal-cache", 01777);
 	mkdir("/private/var/mobile/Media", 0755);
 	mkdir(DIR_PATH, 0755);
 	chmod(DIR_PATH, 0755);
