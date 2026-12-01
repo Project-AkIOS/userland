@@ -20,6 +20,7 @@
 #import "AkiosMetal.h"
 
 #include <dlfcn.h>
+#include <mach/mach_time.h>
 #include <execinfo.h>
 #include <mach/mach.h>
 #include <os/lock.h>
@@ -407,7 +408,36 @@ akm_rb_install(void)
 			const char *cn = k ? "RBNullDevice" : "RBDevice";
 			akm_rb_hook(cls[k], NO, "renderImageInRect:options:renderer:", ^id(id self, CGRect r, id o, id rnd) {
 				AKM_RB_SAY(slot, "-[%s renderImageInRect:%.0fx%.0f options:renderer:] (sync)", cn, r.size.width, r.size.height);
-				return ((id (*)(id, SEL, CGRect, id, id))akm_rb_o[slot])(self, sel_registerName("renderImageInRect:options:renderer:"), r, o, rnd);
+				id img = ((id (*)(id, SEL, CGRect, id, id))akm_rb_o[slot])(self, sel_registerName("renderImageInRect:options:renderer:"), r, o, rnd);
+				static int forced;
+				if (__atomic_add_fetch(&forced, 1, __ATOMIC_RELAXED) <= 6) {
+					/* the options, and the image's pixels FORCED on a background queue (drawn into a bitmap): does the
+					 * render behind it ever finish, and with what? */
+					const int nth = forced;
+					akios_say("rbtrace:   image %d: %s, options %s\n", nth, img ? "returned" : "NIL",
+					    [[[o description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "] UTF8String] ?: "nil");
+					if (img != nil) {
+						dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+							size_t (*gw)(void *) = dlsym(RTLD_DEFAULT, "CGImageGetWidth"), (*gh)(void *) = dlsym(RTLD_DEFAULT, "CGImageGetHeight");
+							void *(*cs)(void) = dlsym(RTLD_DEFAULT, "CGColorSpaceCreateDeviceRGB");
+							void *(*mk)(void *, size_t, size_t, size_t, size_t, void *, uint32_t) = dlsym(RTLD_DEFAULT, "CGBitmapContextCreate");
+							void (*draw)(void *, CGRect, void *) = dlsym(RTLD_DEFAULT, "CGContextDrawImage");
+							if (!gw || !gh || !cs || !mk || !draw) { akios_say("rbtrace:   image %d: no CoreGraphics here\n", nth); return; }
+							const size_t w = gw((__bridge void *)img), h = gh((__bridge void *)img);
+							uint8_t *px = calloc(w * h, 4);
+							void *space = cs(), *ctx = mk(px, w, h, 8, w * 4, space, 1 /* premultiplied last */);
+							akios_say("rbtrace:   image %d: %zux%zu, forcing its pixels ...\n", nth, w, h);
+							const uint64_t t0 = mach_absolute_time();
+							if (ctx) draw(ctx, (CGRect){ { 0, 0 }, { (CGFloat)w, (CGFloat)h } }, (__bridge void *)img);
+							size_t nz = 0;
+							for (size_t i = 0; i < w * h * 4; i++) nz += px[i] != 0;
+							akios_say("rbtrace:   image %d: pixels came in %llu ms, %zu of %zu bytes not zero\n", nth,
+							    (unsigned long long)((mach_absolute_time() - t0) * 125 / 3 / 1000000), nz, w * h * 4);
+							free(px);
+						});
+					}
+				}
+				return img;
 			}, &akm_rb_o[slot]);
 			akm_rb_hook(cls[k], NO, "renderImageInRect:options:renderer:completionQueue:handler:", ^void(id self, CGRect r, id o, id rnd, id q, id h) {
 				AKM_RB_SAY(slot + 1, "-[%s renderImageInRect:%.0fx%.0f options:renderer:completionQueue:handler:] (async)", cn, r.size.width,
