@@ -587,16 +587,30 @@ akm_surface_shape(IOSurfaceRef surface, NSUInteger plane, OSType fourcc, unsigne
 	}
 	const size_t planes = IOSurfaceGetPlaneCount(surface);
 	const BOOL xrOverBGRA = descriptor.pixelFormat >= 552 && descriptor.pixelFormat <= 555 && IOSurfaceGetPixelFormat(surface) == 'BGRA';
+	/* (12-01) Apple's RGB views of two-plane surfaces (RGB8_444_2P 542: RenderBox's widget surfaces): the GPU's own RGBA8
+	 * image of the surface, which the kernel put after the planes (MiniIOSurface.cpp) -- rows of 64-byte multiples, in
+	 * whole pages at the end of the allocation. Only 4:4:4 (both planes the surface's size) has one. */
+	const size_t imgRows = (IOSurfaceGetWidth(surface) * 4 + 63) & ~(size_t)63;
+	const size_t imgBytes = round_page(imgRows * IOSurfaceGetHeight(surface));
+	const BOOL rgb2p = descriptor.pixelFormat >= 540 && descriptor.pixelFormat <= 548 && planes == 2 && plane == 0 &&
+	    IOSurfaceGetWidthOfPlane(surface, 1) == IOSurfaceGetWidth(surface) && IOSurfaceGetHeightOfPlane(surface, 1) == IOSurfaceGetHeight(surface) &&
+	    IOSurfaceGetAllocSize(surface) >= imgBytes + IOSurfaceGetBytesPerRowOfPlane(surface, 0) * IOSurfaceGetHeight(surface) +
+	    IOSurfaceGetBytesPerRowOfPlane(surface, 1) * IOSurfaceGetHeight(surface);
 	if ((planes == 0 && plane != 0) || (planes != 0 && plane >= planes) || descriptor.textureType != MTLTextureType2D ||
-	    (descriptor.pixelFormat >= 500 && !xrOverBGRA)) {
-		akios_say("refused: a texture of type %lu, pixel format %lu over plane %lu of IOSurface %u (%zu planes): 2D, one plane of a "
-		    "colour format is served\n", (unsigned long)descriptor.textureType, (unsigned long)descriptor.pixelFormat,
-		    (unsigned long)plane, IOSurfaceGetID(surface), planes);
+	    (descriptor.pixelFormat >= 500 && !xrOverBGRA && !rgb2p)) {
+		const uint32_t fcc = IOSurfaceGetPixelFormat(surface);
+		akios_say("refused: a texture of type %lu, pixel format %lu over plane %lu of IOSurface %u (%zu planes, '%c%c%c%c', %zux%zu, "
+		    "plane 0 rows %zu, plane 1 %zux%zu rows %zu, %zu bytes in all): 2D, one plane of a colour format is served\n",
+		    (unsigned long)descriptor.textureType, (unsigned long)descriptor.pixelFormat, (unsigned long)plane, IOSurfaceGetID(surface), planes,
+		    (char)(fcc >> 24), (char)(fcc >> 16), (char)(fcc >> 8), (char)fcc, IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface),
+		    IOSurfaceGetBytesPerRowOfPlane(surface, 0), IOSurfaceGetWidthOfPlane(surface, 1), IOSurfaceGetHeightOfPlane(surface, 1),
+		    IOSurfaceGetBytesPerRowOfPlane(surface, 1), IOSurfaceGetAllocSize(surface));
 		return nil;
 	}
-	const size_t rows = planes != 0 ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) : IOSurfaceGetBytesPerRow(surface);
+	const size_t rows = rgb2p ? imgRows : planes != 0 ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) : IOSurfaceGetBytesPerRow(surface);
 	const size_t height = planes != 0 ? IOSurfaceGetHeightOfPlane(surface, plane) : IOSurfaceGetHeight(surface);
-	void *cpu = planes != 0 ? IOSurfaceGetBaseAddressOfPlane(surface, plane) : IOSurfaceGetBaseAddress(surface);
+	void *cpu = rgb2p ? (uint8_t *)IOSurfaceGetBaseAddress(surface) + (IOSurfaceGetAllocSize(surface) - imgBytes) :
+	    planes != 0 ? IOSurfaceGetBaseAddressOfPlane(surface, plane) : IOSurfaceGetBaseAddress(surface);
 	const OSType fourcc = IOSurfaceGetPixelFormat(surface);
 	MTLTextureUsage usage = descriptor.usage & ~(MTLTextureUsage)MTLTextureUsagePixelFormatView & (MTLTextureUsage)0xffff;
 	unsigned format = (unsigned)descriptor.pixelFormat;
@@ -615,8 +629,8 @@ akm_surface_shape(IOSurfaceRef surface, NSUInteger plane, OSType fourcc, unsigne
 	akm_surface_shape(surface, plane, fourcc, (unsigned)descriptor.pixelFormat, format, descriptor.width, descriptor.height,
 	    rows, usage, descriptor.storageMode);
 	uint8_t args[AKIOS_RESOURCE_ARGS_SIZE] = { 0 };
-	AkiosMaliTexture *texture = [[AkiosMaliTexture alloc] initWithDevice:self descriptor:descriptor iosurface:surface plane:plane field:0
-	    args:args argsSize:sizeof(args)];
+	AkiosMaliTexture *texture = [[AkiosMaliTexture alloc] initWithDevice:self descriptor:descriptor iosurface:surface plane:plane
+	    field:rgb2p ? 0x414b4749 /* 'AKGI': the GPU's image (the kernel's kIOGPUFieldGPUImage) */ : 0 args:args argsSize:sizeof(args)];
 	if (texture == nil || [texture gpuAddress] == 0) {
 		akios_say("refused: a texture over IOSurface %u: IOGPU made no resource of it\n", IOSurfaceGetID(surface));
 		return nil;

@@ -1337,6 +1337,16 @@ main(int argc, char **argv)
 			    sys ? object_getClassName(sys) : "nil", rb ? "loaded" : dlerror(), supported, shared ? object_getClassName(shared) : "nil",
 			    wrapped ? object_getClassName(wrapped) : "nil");
 		}
+		/* E8 (12-01): Metal's names for the private pixel formats 500..589 (MTLPixelFormatGetName) */
+		{
+			const char *(*getName)(unsigned long) = dlsym(RTLD_DEFAULT, "MTLPixelFormatGetName");
+			printf("E8:");
+			for (unsigned long f = 500; getName != NULL && f < 590; f++) {
+				const char *n = getName(f);
+				if (n != NULL && n[0] != 0 && strstr(n, "Invalid") == NULL) printf(" %lu=%s", f, n + (strncmp(n, "MTLPixelFormat", 14) == 0 ? 14 : 0));
+			}
+			printf("\n");
+		}
 		CFRelease(surface);
 		printf("all steps passed\n");
 	}
