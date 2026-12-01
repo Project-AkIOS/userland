@@ -676,6 +676,7 @@ akm_spec_queue(void)
 
 - (void)setRenderPipelineState:(id)state
 {
+	AKM_TIME(3);
 	if (state != nil && ![state isKindOfClass:[AkiosMaliRenderPipelineState class]]) {
 		static int told;
 		char what[160];
@@ -1345,6 +1346,7 @@ akm_trace_draw(const void *which, const char *program, const struct hakios_metal
        indexBuffer:(id)indexBuffer indexType:(MTLIndexType)indexType indexOffset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex
       baseInstance:(NSUInteger)baseInstance
 {
+	AKM_TIME(0);
 	[self akDrawOnce:primitive vertexStart:start vertexCount:count instanceCount:instances indexBuffer:indexBuffer indexType:indexType
 	     indexOffset:indexOffset baseVertex:baseVertex baseInstance:baseInstance];
 }
@@ -1378,6 +1380,8 @@ akm_trace_draw(const void *which, const char *program, const struct hakios_metal
 		hakios_metal_cb_refuse(cb, _refused);
 		return;
 	}
+	uint64_t akS = akm_now(), akE;
+#define AKM_LAP(k) if (akm_cpustats_on) (akE = mach_absolute_time(), __atomic_add_fetch(&akm_cpu_abs[k], akE - akS, __ATOMIC_RELAXED), __atomic_add_fetch(&akm_cpu_n[k], 1, __ATOMIC_RELAXED), akS = akE)
 	/* what the draw names, kept by the command buffer until it has completed (the memory goes with the object) */
 	[_akCommandBuffer akHold:_pipeline];
 	[_akCommandBuffer akHold:indexBuffer];
@@ -1386,6 +1390,7 @@ akm_trace_draw(const void *which, const char *program, const struct hakios_metal
 	for (unsigned i = 0; i < _fsHighest; i++) [_akCommandBuffer akHold:_fsBuffers[i]];
 	for (unsigned i = 0; i < _fsHighestTexture; i++) [_akCommandBuffer akHold:_fsTextures[i]];
 	for (unsigned i = 0; i < _vsHighestTexture; i++) [_akCommandBuffer akHold:_vsTextures[i]];
+	AKM_LAP(4);
 	for (unsigned i = 0; i < _vsHighest; i++) {
 		vs[i] = _vsBuffers[i] != nil ? [_vsBuffers[i] akCore] : NULL;
 	}
@@ -1405,6 +1410,7 @@ akm_trace_draw(const void *which, const char *program, const struct hakios_metal
 		vsSamp[i] = _vsSamplers[i] != nil ? [_vsSamplers[i] akCore] : NULL;
 	}
 	hakios_metal_cb_set_vertex_textures(cb, vsTex, _vsHighestTexture, vsSamp, _vsHighestSampler);
+	AKM_LAP(5);
 	hakios_metal_program *program = [_pipeline akProgramFor:fs offsets:_fsOffsets count:_fsHighest];
 	if (program == NULL) {
 		/* (11-26) an uber shader drawn only by its specialisations (akProgramFor: waits for them), none to be had for
@@ -1413,6 +1419,7 @@ akm_trace_draw(const void *which, const char *program, const struct hakios_metal
 		return;
 	}
 
+	AKM_LAP(6);
 	akm_dump_config(hakios_metal_program_name(program), fs, _fsOffsets, _fsHighest);
 	if (akm_trace_draw([_pipeline akProgram], hakios_metal_program_name([_pipeline akProgram]), &_pass, fsTex, _fsHighestTexture, (unsigned)primitive, 0)) {
 		return;
@@ -1420,6 +1427,7 @@ akm_trace_draw(const void *which, const char *program, const struct hakios_metal
 	if (akm_luma_boost_left_out(hakios_metal_program_name([_pipeline akProgram]))) {
 		return;
 	}
+	AKM_LAP(7);
 	if (indexBuffer != nil && ![indexBuffer isKindOfClass:[AkiosMaliBuffer class]]) {
 		akios_say("refused: an indexed draw from a %s, not a buffer of this device; the command buffer is failed\n", class_getName(object_getClass(indexBuffer)));
 		hakios_metal_cb_refuse(cb, "an indexed draw from a buffer that is not this device's");
@@ -1816,6 +1824,7 @@ akm_trace_draw(const void *which, const char *program, const struct hakios_metal
 
 - (void)endEncoding
 {
+	AKM_TIME(2);
 	/* a Clear no draw spent: the pass still owes it (a pass that only clears is how many clients wipe a drawable) */
 	/* (not on a command buffer a refused draw already failed -- it holds an error before commit: its first sentence is the one that matters) */
 	if (akm_owes_clear(&_pass) && hakios_metal_cb_error([self akCb])[0] == '\0' &&
@@ -1987,6 +1996,7 @@ akm_trace_draw(const void *which, const char *program, const struct hakios_metal
  * command buffer's error says why */
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor
 {
+	AKM_TIME(1);
 	struct hakios_metal_render_pass pass;
 	AkiosMaliTexture *texture = nil;
 	char why[256];

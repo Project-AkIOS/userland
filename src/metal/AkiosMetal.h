@@ -3,6 +3,7 @@
  * that are called or overridden (no public headers; types from the method encodings on the phone or from the callers in
  * IOGPU.framework/AGXMetalG14, ref/iogpu-research/phase6-plan.md), and our classes' interfaces.
  */
+#include <mach/mach_time.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <IOKit/IOKitLib.h>
@@ -41,6 +42,19 @@ extern io_connect_t IOGPUDeviceGetConnect(void *device);
 @interface IOGPUMetalResidencySet : NSObject
 - (instancetype)initWithDevice:(id)device descriptor:(MTLResidencySetDescriptor *)descriptor args:(void *)args argsSize:(uint32_t)argsSize;
 @end
+
+/* (12-01) processor time inside the driver's own calls, by kind (metal_cpustats): summed, said by akm_commit_stats */
+extern uint64_t akm_cpu_abs[8], akm_cpu_n[8];
+extern int akm_cpustats_on;     /* (boot-arg metal_cpustats; off: no clock is read) */
+struct akm_timer { uint64_t t0; int slot; };
+static inline uint64_t akm_now(void) { return akm_cpustats_on ? mach_absolute_time() : 0; }
+static inline void akm_timer_done(struct akm_timer *t)
+{
+	if (!akm_cpustats_on) return;
+	__atomic_add_fetch(&akm_cpu_abs[t->slot], mach_absolute_time() - t->t0, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&akm_cpu_n[t->slot], 1, __ATOMIC_RELAXED);
+}
+#define AKM_TIME(s) struct akm_timer __attribute__((cleanup(akm_timer_done))) akm_timer_ = { akm_now(), (s) }
 
 /* (11-30) indirect command buffers, emulated (AkiosMetalIndirect.m) */
 void akios_icb_replay(id encoder, id icb, NSRange range, BOOL render);

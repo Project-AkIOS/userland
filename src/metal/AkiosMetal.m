@@ -95,7 +95,7 @@ akm_trace(const char *line, size_t n)
 void
 akios_say(const char *format, ...)
 {
-	char line[512];
+	char line[1024];
 	va_list ap;
 	int at;
 
@@ -1158,6 +1158,10 @@ akm_res_offset(void)
 @implementation AkiosMaliCommandBuffer {
 	struct akios_cb_tail _tail;     /* the stream -commit built (0: no GPU work) */
 	hakios_metal_cb *_akCore;       /* what the encoders recorded (NULL: the device has no core) */
+	uint64_t _akBorn;               /* (12-01) when it was made (mach time), for the commit statistics */
+#define AKM_SEEN 256
+	struct { uintptr_t key; unsigned usage; } _akSeen[AKM_SEEN];   /* (12-01) what -akHold: has held already (its fast way) */
+	os_unfair_lock _akSeenLock;
 	NSMutableArray *_akHeld;        /* what the encoders bound, alive until completion (retained or not: see -akHold:) */
 	NSMapTable *_akUsage;           /* each IOGPU resource bound -> its usage bits (for the resource list) */
 }
@@ -1175,6 +1179,7 @@ akm_res_offset(void)
 	}
 	hakios_metal_device *core = [(AkiosMaliDevice *)[queue device] akCore];
 
+	_akBorn = akm_now();
 	_akCore = core != NULL ? hakios_metal_cb_new_external(core) : NULL;
 	if (_akCore != NULL) {
 		/* (a refused piece of work left out, the rest run -- akios_strict) */
@@ -1205,6 +1210,16 @@ akm_res_offset(void)
 - (void)akHold:(id)object usage:(unsigned)usage
 {
 	if (object != nil) {
+		/* (12-01) held already with this use, by this command buffer: nothing to do. A draw holds ~10 objects, the
+		 * same ones draw after draw; the full way below (a lock, an array, a map, a number object) took 19 us of every
+		 * draw, 1.5 ms of a window-server frame. A small direct-mapped memory of what was held; a miss takes the full
+		 * way, which is always right. */
+		const uintptr_t key = (uintptr_t)(__bridge void *)object;
+		const unsigned slot = (unsigned)((key >> 4) ^ (key >> 12)) & (AKM_SEEN - 1);
+		os_unfair_lock_lock(&_akSeenLock);
+		const bool seen = _akSeen[slot].key == key && (_akSeen[slot].usage & usage) == usage;
+		os_unfair_lock_unlock(&_akSeenLock);
+		if (seen) return;
 		@synchronized (_akHeld) {
 			[_akHeld addObject:object];
 			if ([object isKindOfClass:[IOGPUMetalResource class]]) {
@@ -1213,9 +1228,14 @@ akm_res_offset(void)
 					    NSPointerFunctionsStrongMemory valueOptions:NSPointerFunctionsStrongMemory];
 				}
 				NSNumber *had = [_akUsage objectForKey:object];
-				[_akUsage setObject:@(had.unsignedIntValue | usage) forKey:object];
+				usage |= had.unsignedIntValue;
+				[_akUsage setObject:@(usage) forKey:object];
 			}
 		}
+		os_unfair_lock_lock(&_akSeenLock);
+		_akSeen[slot].key = key;
+		_akSeen[slot].usage = usage;
+		os_unfair_lock_unlock(&_akSeenLock);
 	}
 }
 
@@ -1275,12 +1295,79 @@ akm_res_offset(void)
 /* The core's work built into a Mali stream (in the core's memory, IOGPU resources of this connection), named in the
  * tail, BEFORE IOGPU's commit: the submission may be batched with others' and calls -fillCommandBufferArgs: then. A
  * command buffer the core refused (a refused copy, dispatch ...) is committed empty and ends in error at completion. */
+/*
+ * (12-01) WHERE A COMMAND BUFFER'S PROCESSOR TIME GOES, said every 5 s in a process that commits them (boot-arg
+ * metal_cpustats): from its making to commit (the client's encoding through us), and inside -commit: the resource
+ * list, the live check, the core's build of the Mali stream, IOGPU's own commit. The window server's ~7.5 ms a frame
+ * between its tick and its swap is mostly these.
+ */
+uint64_t akm_cpu_abs[8], akm_cpu_n[8];
+int akm_cpustats_on;
+extern int hakios_metal_laps_on;
+
+__attribute__((constructor)) static void
+akm_cpustats_init(void)
+{
+	akm_cpustats_on = hakios_metal_laps_on = akios_boot_arg("metal_cpustats");
+}
+
+static void
+akm_commit_stats(const uint64_t t[6], uint64_t born, unsigned draws)
+{
+	static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+	static uint64_t sum[6], n, since, worst, drawSum;
+	if (!akm_cpustats_on) return;
+	os_unfair_lock_lock(&lock);
+	sum[0] += t[0] - born;
+	for (int i = 1; i < 6; i++) sum[i] += t[i] - t[i - 1];
+	if (t[5] - born > worst) worst = t[5] - born;
+	n++;
+	drawSum += draws;
+	if (since == 0) since = t[5];
+	if ((t[5] - since) * 125 / 3 >= 5000000000ull) {
+#define US(x) ((unsigned long long)((x) * 125 / 3 / 1000 / n))
+		akios_say("cpustats: %llu command buffers in 5 s (%llu draws each): made-to-commit %llu us, then commit: encoder end %llu, "
+			  "resource list %llu, live check %llu, stream build %llu, IOGPU commit %llu us; the longest %llu us in all\n",
+			  (unsigned long long)n, (unsigned long long)(drawSum / n), US(sum[0]), US(sum[1]), US(sum[2]), US(sum[3]), US(sum[4]), US(sum[5]),
+			  (unsigned long long)(worst * 125 / 3 / 1000));
+		{
+			static const char *const kind[8] = { "draws", "pass begins", "pass ends", "pipeline sets", "draw: holds", "draw: core handles", "draw: program for content", "draw: debug hooks" };
+			char line[900]; int at = 0;
+			for (int i = 0; i < 8; i++) {
+				const uint64_t a = __atomic_exchange_n(&akm_cpu_abs[i], 0, __ATOMIC_RELAXED), c = __atomic_exchange_n(&akm_cpu_n[i], 0, __ATOMIC_RELAXED);
+				at += snprintf(line + at, sizeof(line) - at, " %s %llu a buffer, %llu us a buffer (%llu ns each);", kind[i], (unsigned long long)(c / n),
+				    (unsigned long long)(a * 125 / 3 / 1000 / n), (unsigned long long)(c ? a * 125 / 3 / c : 0));
+			}
+			akios_say("cpustats: inside the driver:%s\n", line);
+			{
+				extern uint64_t hakios_metal_laps[16], hakios_metal_lap_n[16];
+				static const char *const lap[8] = { "", "attachment checks", "program checks", "record+push words", "textures+resources", "targets+depth", "vertex setup", "push+retains" };
+				at = 0;
+				for (int i = 1; i < 8; i++) {
+					const uint64_t a = __atomic_exchange_n(&hakios_metal_laps[i], 0, __ATOMIC_RELAXED), c = __atomic_exchange_n(&hakios_metal_lap_n[i], 0, __ATOMIC_RELAXED);
+					at += snprintf(line + at, sizeof(line) - at, " %s %llu ns;", lap[i], (unsigned long long)(c ? a / c : 0));
+				}
+				akios_say("cpustats: the core's draw, each:%s\n", line);
+			}
+		}
+#undef US
+		memset(sum, 0, sizeof(sum));
+		n = worst = drawSum = 0;
+		since = t[5];
+	}
+	os_unfair_lock_unlock(&lock);
+}
+
 - (void)commit
 {
+	uint64_t akT[6];
+	akT[0] = akm_now();
 	[self commitEncoder];
+	akT[1] = akm_now();
 	if (!akios_boot_arg("metal_nolist")) {
 		[self akListResources];
 	}
+	akT[2] = akm_now();
 	if (_akCore != NULL && !akios_boot_arg("metal_nolivecheck")) {
 		/* (11-26) what the work names, still there? A use after free fails the command buffer here, said with what
 		 * the memory was -- not a GPU fault that also takes the submissions after it */
@@ -1304,6 +1391,8 @@ akm_res_offset(void)
 		}
 		os_unfair_lock_unlock(&checking);
 	}
+	akT[3] = akm_now();
+	unsigned akDraws = 0;
 	if (_akCore != NULL) {
 		uint64_t va = 0;
 		uint32_t length = 0;
@@ -1321,7 +1410,10 @@ akm_res_offset(void)
 		akios_say("command buffer %u (%s) committed: stream %u bytes\n", c, [[(id<MTLCommandBuffer>)self label] UTF8String] ?: "no label",
 			  _tail.length);
 	}
+	akT[4] = akm_now();
 	[super commit];
+	akT[5] = akm_now();
+	akm_commit_stats(akT, _akBorn, akDraws);
 }
 
 /* The core lets go first (kernels, textures, buffers it held, the stream back to its ring), with IOGPU's status: a
@@ -1364,6 +1456,9 @@ akm_res_offset(void)
 	@synchronized (_akHeld) {
 		[_akHeld removeAllObjects];
 		[_akUsage removeAllObjects];
+		os_unfair_lock_lock(&_akSeenLock);
+		memset(_akSeen, 0, sizeof(_akSeen));
+		os_unfair_lock_unlock(&_akSeenLock);
 	}
 }
 
